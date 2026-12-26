@@ -12,7 +12,7 @@ A free, self-hosted speed test for your home or office network. Run it on any ma
 - **History and compare**: every run is saved under a label like "Kitchen" or "Office desk".
 - **Small and private**: one static binary in a distroless image, runs as non-root, no accounts, no cloud, no external fonts or CDN.
 
-![Devices panel showing other devices' live speeds](https://raw.githubusercontent.com/puttyman/speed-test-rs/main/docs/screenshots/devices.png)
+![Other devices testing, with their live speeds](https://raw.githubusercontent.com/puttyman/speed-test-rs/main/docs/screenshots/devices.png)
 
 ### Test together
 

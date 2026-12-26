@@ -2,7 +2,7 @@
 
 A free, self-hosted speed test for your home or office network. Run it on any machine on your LAN, open it from any phone, laptop or TV browser, and see how fast your Wi-Fi and wired connections really are. Nothing leaves your network.
 
-![A speed test in progress](docs/screenshots/test-running.png)
+![A download in progress: a stream runs from the server to this laptop, as thick as the data is fast](docs/screenshots/test-running.png)
 
 ## Features
 
@@ -17,25 +17,29 @@ A free, self-hosted speed test for your home or office network. Run it on any ma
 
 Most speed tests measure one device. Real networks are shared: the TV is streaming, a laptop is on a call and a phone is uploading photos. **Test together** runs a synchronised test on every device you choose, at the same moment, and shows what your network delivers when it is busy.
 
-1. Open the page on each device. They appear in the **Devices** panel with their live speeds.
-2. On one device, press **Test together**. The others get an invite and tap **Join**.
-3. The organizer presses **Start**. After a shared 3-2-1 countdown, every device downloads and then uploads at full speed at the same time.
+1. Open the page on each device. Each page lists every device that is here.
+2. On one device, press **Test together**. The others get an invite and press **Join**.
+3. The organizer presses **Start now**. After a shared 3-2-1 countdown, every device downloads and then uploads at full speed at the same time. You see one stream per device, with its speed and share.
 4. The result shows the **total bandwidth**, **each device's share**, whether the split was **even or uneven**, latency under load per device, and a warning when the server's own link is the bottleneck.
 
 The speeds come from the server's own byte counters, so they're consistent across devices. Use it to find out whether your router shares bandwidth fairly, how a mesh node holds up with several clients, or what's left for gaming while the house is streaming.
 
 <p>
-  <img src="docs/screenshots/test-together-invite.png" alt="Another device invites this one to test together; three devices are listed" width="49%">
-  <img src="docs/screenshots/test-together.png" alt="Test together result: total download and upload, each device's share and how evenly it was split" width="49%">
+  <img src="docs/screenshots/test-together-invite.png" alt="A phone invites this computer to test together, with Join and Not now" width="49%">
+  <img src="docs/screenshots/test-together-running.png" alt="Five devices downloading at once: one stream per device, as thick as its speed, with its share" width="49%">
+</p>
+<p>
+  <img src="docs/screenshots/test-together.png" alt="Test together result: who got how much, total download and upload, and how evenly it was split" width="49%">
 </p>
 
 ## Screenshots
 
 <p>
-  <img src="docs/screenshots/devices.png" alt="Devices panel: two other devices uploading, with their live speeds" width="49%">
+  <img src="docs/screenshots/devices.png" alt="Two other devices are testing: their streams and live speeds, and a choice to start when the network is free" width="49%">
   <img src="docs/screenshots/history.png" alt="History grouped by label" width="49%">
 </p>
 <p>
+  <img src="docs/screenshots/result-dark.png" alt="A finished test in the dark theme: throughput over time and what the network is good for" width="49%">
   <img src="docs/screenshots/compare-dark.png" alt="Comparing three rooms in the dark theme" width="49%">
 </p>
 

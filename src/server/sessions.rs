@@ -10,7 +10,7 @@
 //! - the [`DeviceInfo`] from the control socket's `Hello`, plus the presence status
 //!   (phase, label, hidden);
 //! - atomic byte counters (bytes sent to and received from the client) and the live rates
-//!   computed from them every [`SAMPLE_INTERVAL`] by a small sampler task;
+//!   computed from them over the last [`RATE_WINDOW`] by a small sampler task;
 //! - the number of in-flight transfers and a log of the time spans during which the session
 //!   moved data, used to compute [`Concurrency`] (overlap with other sessions) for a run.
 //!
@@ -41,6 +41,9 @@ use crate::model::result::Concurrency;
 
 /// How often the rate sampler runs (and tombstones are reaped).
 pub const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+/// Live rates cover this much time. A slow link drains the socket buffer in lumps, so a
+/// single [`SAMPLE_INTERVAL`] can hold no bytes at all while the device is downloading.
+pub const RATE_WINDOW: Duration = Duration::from_millis(1000);
 /// How long a closed session's activity log stays queryable.
 pub const TOMBSTONE_TTL: Duration = Duration::from_secs(5 * 60);
 /// Activity spans separated by less than this are merged into one (back-to-back requests).
@@ -138,8 +141,8 @@ struct SessionState {
     last_activity: Instant,
     activity: VecDeque<Span>,
     rates: Rates,
-    /// Counter values at the previous sampler tick.
-    last_sample: (Instant, u64, u64),
+    /// Counter values at the sampler ticks of the last [`RATE_WINDOW`], oldest first.
+    samples: VecDeque<(Instant, u64, u64)>,
     /// Set when the session became a tombstone.
     closed_at: Option<Instant>,
 }
@@ -157,7 +160,7 @@ impl SessionState {
             last_activity: now,
             activity: VecDeque::new(),
             rates: Rates::default(),
-            last_sample: (now, 0, 0),
+            samples: VecDeque::from([(now, 0, 0)]),
             closed_at: None,
         }
     }
@@ -378,12 +381,25 @@ impl SessionRegistry {
 
     /// Recomputes every session's rates from its counters (normally done by the sampler).
     pub fn sample_now(&self) {
-        let now = Instant::now();
+        self.sample_at(Instant::now());
+    }
+
+    fn sample_at(&self, now: Instant) {
         for session in self.sessions() {
             let sent = session.bytes_sent();
             let received = session.bytes_received();
             let mut st = lock(&session.state);
-            let (at, prev_sent, prev_received) = st.last_sample;
+            // Keep one sample that is at least a window old, so the window stays full.
+            while st
+                .samples
+                .get(1)
+                .is_some_and(|s| now.saturating_duration_since(s.0) >= RATE_WINDOW)
+            {
+                st.samples.pop_front();
+            }
+            let Some(&(at, prev_sent, prev_received)) = st.samples.front() else {
+                continue;
+            };
             let secs = now.saturating_duration_since(at).as_secs_f64();
             if secs <= 0.0 {
                 continue;
@@ -392,7 +408,7 @@ impl SessionRegistry {
                 down_bps: sent.saturating_sub(prev_sent) as f64 * 8.0 / secs,
                 up_bps: received.saturating_sub(prev_received) as f64 * 8.0 / secs,
             };
-            st.last_sample = (now, sent, received);
+            st.samples.push_back((now, sent, received));
         }
     }
 
@@ -899,6 +915,31 @@ mod tests {
         assert!(reg.snapshot()[0].counts());
         drop(t);
         assert!(reg.snapshot()[0].closed);
+    }
+
+    #[tokio::test]
+    async fn live_rates_cover_the_last_second() {
+        let reg = SessionRegistry::new(16, 8);
+        let a = reg.attach(id(1), Role::Data, None, None).unwrap();
+        // 1 MB lands every other tick: a steady 16 Mbps, never 0 and never 32.
+        let mut now = Instant::now();
+        for tick in 0..12 {
+            now += SAMPLE_INTERVAL;
+            if tick % 2 == 0 {
+                a.session().add_sent(1_000_000);
+            }
+            reg.sample_at(now);
+            if tick >= 4 {
+                let bps = reg.snapshot()[0].rates.down_bps;
+                assert!((bps - 16e6).abs() < 1e3, "{tick}: {bps}");
+            }
+        }
+        // Back to 0 a second after the last byte.
+        for _ in 0..5 {
+            now += SAMPLE_INTERVAL;
+            reg.sample_at(now);
+        }
+        assert_eq!(reg.snapshot()[0].rates.down_bps, 0.0);
     }
 
     #[tokio::test]

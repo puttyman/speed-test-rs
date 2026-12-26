@@ -347,7 +347,8 @@ from page load, not only during a test, and appears in every other browser's **D
 panel (§7.11) with its device name, label, state (idle, or the phase it is testing) and live
 speed.
 - **Live speed comes from the server.** The server counts the bytes it sends and receives on
-  each session's data sockets and computes a per-device rate every 250 ms. A slow or
+  each session's data sockets and every 250 ms computes a per-device rate over the last
+  second (one 250 ms sample can be empty on a slow link). A slow or
   backgrounded client therefore can't misreport, and peers see consistent numbers. Clients
   only report their phase and, at the end, their summary.
 - The server broadcasts a single combined `Peers` frame at most **4 times per second** to all
@@ -357,7 +358,8 @@ speed.
 **2. Group test (synchronized).** To measure shared capacity on purpose:
 1. Any device taps **Test together**. This creates a group, and every other open device shows
    an invite ("Office Mac wants to test together · Join", with "Test together · 1 min each
-   way" under it).
+   way" under it). The invite goes away on every device as soon as the group starts, is
+   cancelled or expires.
 2. Devices join. The host sees the member list, picks the **length** with the same slider
    as the Timed setting (§7.8; it starts at the host's Timed length, or the server default
    with Automatic), and taps **Start**. Members see the length in the lobby ("1 min each way").
@@ -390,7 +392,7 @@ the server records the overlap. Each result gets
 `concurrency: { peers_max, overlap_ms, overlap_ratio }`. The UI shows a badge ("Tested while
 2 other devices were active"), and history and compare can filter overlapped runs out, so a
 loaded result isn't mistaken for the access point's capacity. Before a solo test starts while
-others are testing, the UI asks: **Wait** (queue until they finish) or **Test anyway**.
+others are testing, the UI offers **Start when free** (queue until they finish) or **Test anyway**.
 
 **Server bottleneck warning.** Concurrent tests can saturate the *server's* link rather than
 the Wi-Fi. On Linux the server reads its interface speed (`/sys/class/net/<iface>/speed`) for
@@ -577,36 +579,41 @@ Motion shows the test's progress and direction. The rules:
 
 | Element | Behavior |
 |---|---|
-| **Packet flow** (signature visual) | A canvas behind the hero where particles stream **down** during download and **up** during upload, tinted with the series color. Particle speed and density follow live throughput on a log scale. During latency phases, single pulses travel out and back, one per probe. Idle state: a slow ambient drift. |
-| **Number count-up** | The hero number and tile values tween to each new value with a spring (`--ease-spring`, about 400 ms). They never jump. Tabular numerals keep the width stable. |
-| **Live throughput chart** | An area chart under the hero draws in real time (one point per completed sample plus interpolated live points). Payload-size changes are marked with thin ticks. |
-| **Phase timeline** | A stepper (Latency → Download → Upload → Packet loss) where the active step fills like a progress bar, completed steps get a check, and skipped steps are dimmed. |
-| **Result reveal** | When the run finishes, the tiles settle in turn (staggered 60 ms, translate and fade), the quality badges flip in, and the detail charts draw their lines. |
+| **Stream** (signature visual) | A canvas between the server and each device on the test page. The stream is as thick as the data is fast, and data takes 1.5 s to cross, so a dip starts at one end and travels to the other. Download flows from the server, upload to it, tinted with the series color; several devices leave the server stacked into one trunk, whose thickness is the total, in their device colors. Latency probes are waves on the line, one per probe. The packet loss test sends rows of dots, and lost packets fall out in red. Idle state: one dot wanders between the two ends. |
+| **Number count-up** | The hero number tweens to each new value with a spring (`--ease-spring`, about 400 ms). It never jumps. Tabular numerals keep the width stable. |
+| **Live throughput chart** | When the run finishes, the stream settles into an area chart of the whole run in the same place. Payload-size changes are marked with thin ticks. |
+| **Phase strip** | One cell per phase (Latency, Download, Upload, Packet loss). The active cell's top edge fills like a progress bar, and the result drops into the cell when the phase is done. Phases the profile skips say so. |
+| **Result reveal** | When the run finishes, the quality badges flip in and the detail charts draw their lines. |
 | **Page transitions** | The View Transitions API is used for navigation between test, history, compare and run pages, with the hero number morphing into its history row. It does nothing in browsers without support. |
 | **Micro-interactions** | Button press scale, hover lift on cards, and a pulsing ring on the Start button while idle |
 
 **Performance rules.** The animation must never affect the measurement:
-- Only `transform` and `opacity` are animated in CSS. The packet-flow canvas runs on `requestAnimationFrame`.
-- The particle count is capped, scaled to device pixel ratio and hardware concurrency.
-- If frame time exceeds 20 ms for 1 s, the particles drop to a lightweight mode. They also pause while the tab is hidden.
+- Only `transform` and `opacity` are animated in CSS. The stream canvas runs on `requestAnimationFrame`.
+- The canvas resolution is capped at 2x, and the packet count is capped and scaled to hardware concurrency.
+- If frame time exceeds 20 ms for 1 s, the stream drops to a lightweight mode. It also pauses while the tab is hidden.
 - Measurement code never waits on animation. Animation reads from a signal fed by the engine, never the other way round.
 
-**Reduced motion.** With `prefers-reduced-motion: reduce` (or the in-app toggle), particles are
-replaced by a static gradient, count-ups become crossfades, and view transitions are turned off.
+**Reduced motion.** With `prefers-reduced-motion: reduce` (or the in-app toggle), the
+stream is drawn as a still shape that is refreshed four times a second, count-ups and
+crossfades are immediate, and view transitions are turned off.
 
 ### 7.4 Layout and components
 
 - **Theme**: **light-first** (white page, `#f7f7f7` cards, near-black type and pill buttons), with a deep blue-grey dark theme (`#171d26`). Follows `prefers-color-scheme` by default, with a manual toggle.
-- **Hero**:
-  - a large display-weight headline number (current or final download speed) over the packet-flow canvas
-  - the phase timeline
-  - the **Start / Stop / Test again** pill button
-  - the label field (§7.7)
-- **Metric tiles**: Download, Upload, Latency, Jitter, Packet loss. Each tile has a series-color
-  accent, a large tabular value with its unit, and a small sparkline. Each tile updates live while its phase runs.
-- **Network quality** card: Video streaming, Online gaming and Video chatting, each with a
-  status badge that shows the class name as text.
-- **Server / connection** card: server name, version, client IP, transport, streams and profile.
+- **Hero**, in one card:
+  - what is being measured with its large live number, or a sentence when that says more:
+    "Ready to test", "Great for streaming, gaming and calls", "Shared evenly between 5 devices"
+  - one line of context: the current step and time left, or how the run compares with earlier
+    runs with this label
+  - the **Start / Stop / Test again** pill button and the label field (§7.7)
+  - the **stage**: the server, the streams (§7.3) and one row per device in the test
+  - the **phase strip** (§7.3), which keeps the results: latency with jitter, download and
+    upload with latency under load (or peak and average for timed runs), packet loss
+- **Network quality**: Video streaming, Online gaming and Video calls, each with a status badge
+  that shows the class name as text and the measurement behind it ("Room for 37 4K streams at
+  25 Mbps each").
+- **Fold** ("Every measurement and the server"): the detail section and the server / connection
+  card (server name, version, client IP, transport, streams and profile).
 - **Detail section**, one card per metric:
   - Latency: box plot of idle, download-loaded and upload-loaded RTTs, with jitter values.
   - Download / Upload: a dot plot of every sample per payload size (100 kB … 1 GB), with the p90 line.
@@ -678,8 +685,8 @@ Page Up/Down, Home and End work, and the value is announced as text, e.g. "1 min
 such as "Download 30 s, then upload 30 s". It runs the `timed` profile (§5.3).
 
 During a timed step the hero caption counts down ("Download · 23 s left") behind a small
-countdown ring, and the phase timeline fills with the elapsed time. After a timed run the
-Download and Upload tiles read "Peak 941 · Avg 902 Mbps" instead of the latency under load
+countdown ring, and the phase strip fills with the elapsed time. After a timed run the
+Download and Upload results read "Peak 941 · Avg 902 Mbps" instead of the latency under load
 (still in the latency box plots). The live throughput chart thins long runs to about one point
 per two pixels. The run page (`/runs/{id}`) shows the same tiles plus the stored throughput
 series (§6.3) as a chart, so dips, throttling and recovery stay visible later; the run facts
@@ -719,34 +726,36 @@ read "Profile: Timed · 1 min each way".
 - Live values are announced politely (`aria-live="polite"`), throttled to phase completion.
 - Full keyboard support, and visible focus rings in the brand color.
 
-### 7.11 Devices panel and group test
+### 7.11 Devices and group test
 
-- **Devices panel** on the test page: a horizontal strip of device cards (it wraps to a list on
-  mobile). Each card shows:
-  - device-type icon, name and label
-  - "You" on the current device
-  - state: *Idle*, or *Testing · Download* with a live speed and a tiny sparkline in the
-    device's categorical color
-
+- **Devices row** on the test page: "3 devices here", then each device with its type icon, name
+  and label ("You" on the current device), or its phase and live speed while it tests.
   New devices slide in, and leaving devices fade out (`--dur-slow`). When nobody else is
-  connected, the panel collapses to a single line: "Only this device is connected".
-- **While others are testing**, the packet-flow canvas also shows their traffic as faint
-  particles in their device colors, so it is visible that the network is shared.
+  connected, the row says "Only this device is connected".
+- **While others are testing**, they join the stage with their own stream, name and speed, so it
+  is visible that the network is shared. During a run, the hero also says how much they use.
 - **Group length**: in the forming group the host has a **Length** slider (the same stops,
-  plus the server default when it isn't one); members see "1 min each way" in the lobby and
-  in the invite. The group result table shows each device's average with its **peak** under it.
-- **Before a solo test** while others are active, an inline prompt offers **Wait for them** or
-  **Test anyway** (§5.11). Results that overlapped carry a "Shared network" badge.
+  plus the server default when it isn't one); members see "10 s download, then 10 s upload" in
+  the lobby and in the invite. The group result table shows each device's average with its
+  **peak** under it.
+- **Before a solo test** while others are active, the hero says who is testing and offers
+  **Start when free** (the test then starts by itself) or **Test anyway** (§5.11). Results that
+  overlapped carry a "Shared network" badge.
 - **Test together**:
-  - The host taps it, and every other device sees an invite toast with **Join**.
-  - The host sees members join live, then taps **Start**, and all devices count down 3-2-1.
-  - During the test, each device shows one lane per member (live bar and speed) plus a big
-    **Total** number.
+  - The host taps it, and every other device's hero shows the invite with **Join** and
+    **Not now**. On other pages, during a run and next to a fresh result it is a toast instead.
+  - The host sees members join live on the stage (dashed until they do), then taps
+    **Start now**, and all devices count down 3-2-1.
+  - During the test, the stage has one stream per member with its speed and share, and the hero
+    shows the **Total**. A member that drops out stays, dashed and "Disconnected".
+  - The hero then says how the network was shared: "Shared evenly between 5 devices"
+    (the fastest got less than 1.5× the slowest), or "Gaming PC got 8× the speed of Old iPhone".
   - The **result** shows:
     - a stacked area chart of each device's throughput over time, with direct labels
     - the aggregate download and upload
     - each device's share as a percentage
-    - a fairness meter (Jain's index shown as "Even / Uneven split")
+    - a fairness meter (Jain's index shown as "Even split" from 0.95,
+      otherwise "Uneven split")
     - the server-bottleneck warning, when it applies
   - Group results appear in history as one expandable row.
 
@@ -1025,7 +1034,7 @@ plainly: the test measures the slowest hop between the browser and the server.
 | Unit | `model::stats`, `model::scores` (table tests mirroring Cloudflare's thresholds), protocol serde round-trips, profile and ramp-halting logic | `cargo test` |
 | Server integration | WebSocket download/upload correctness (byte counts, acks), limits and busy errors, HTTP `__down`/`__up`, run CRUD against a temp SQLite file | `cargo test --features ssr` with `tokio-tungstenite` as the client |
 | WebRTC | str0m echo against a headless Chromium data channel | Playwright |
-| End-to-end | Full `quick` profile in Chromium. Asserts all tiles populate, the run saves and appears in history. | `cargo leptos end-to-end` (Playwright) |
+| End-to-end | Full `quick` profile in Chromium. Asserts every phase of the strip gets its result, the run saves and appears in history. | `cargo leptos end-to-end` (Playwright) |
 | UI and motion | Visual regression screenshots (light, dark, 360 px, reduced motion). Checks that the animation stays off the measurement path: a `quick` run with particles on and off gives results within 5%. | Playwright |
 | PWA | Manifest is valid, service worker registers over HTTPS (mkcert certificate in CI), the app shell loads offline, and `/api` and `/ws` requests are never served from cache | Playwright |
 | Multi-device | Simulated clients (tokio-tungstenite) for presence fan-out, group lifecycle, server byte-counter rates, fairness math (unit), overlap flagging; Playwright with 3 browser contexts for the panel and group flow | `cargo test --features ssr` + Playwright |
@@ -1042,9 +1051,9 @@ src/
   lib.rs               # hydrate entry
   app.rs               # router, shell, layout
   pages/               # test.rs, history.rs, compare.rs, run.rs
-  components/          # hero, metric_tile, quality_card, phase_timeline, label_picker,
+  components/          # hero, stage, metric_tile, quality_card, phase_timeline, label_picker,
                        #   units_toggle, charts/{box_plot,dot_plot,sparkline,live_area},
-                       #   motion/{packet_flow (canvas), count_up, reveal}
+                       #   motion/{stream (canvas), count_up, reveal}
   engine/              # (hydrate) client measurement engine: ws.rs, http.rs, rtc.rs, runner.rs
   model/               # (shared) protocol.rs, result.rs, profile.rs, stats.rs, scores.rs
   server/              # (ssr) api.rs, ws.rs, http_measure.rs, rtc.rs, storage.rs,
@@ -1069,7 +1078,7 @@ Dockerfile, docker-compose.yml
 |---|---|---|---|
 | **M0** | **Modernize** *(done in this change)* | Upgrade Leptos 0.6 → 0.8 and Axum 0.7 → 0.8. Drop Thaw. Rename the crate `leptops-axum` → `speed-test-rs`. Fix the broken build. Commit `Cargo.lock`. Add `/api/health`, a Cloudflare-style placeholder layout, the Dockerfile, compose, and the license. | `cargo leptos build` succeeds. The page hydrates with no console errors. The Docker image builds and serves. |
 | M1 | WebSocket engine and design foundation | `model::{protocol,stats,profile}`. `/ws/probe` and `/ws/data`. Client engine for idle latency, jitter, download and upload with ramp halting. **Design tokens** (§7.2, `docs/design/tokens.md`), self-hosted open fonts, base components, live tiles with count-up, phase timeline, units toggle (§7.6). | The `quick` profile completes on localhost and over Wi-Fi with plausible numbers. Unit and integration tests pass. The UI uses tokens only (no raw colors in components). |
-| M2 | Loaded latency, scores, charts, motion | Probe during load. AIM scores. Box plot, dot plot, sparkline, live area chart. Detail section. **Motion system** (§7.3): packet-flow canvas, result reveal, micro-interactions, reduced-motion mode, performance guard. Dark and light theme toggle. | Scoring unit tests match the Cloudflare SDK. 60 fps on a mid-range phone. A `quick` run with animation on and off gives results within 5%. |
+| M2 | Loaded latency, scores, charts, motion | Probe during load. AIM scores. Box plot, dot plot, sparkline, live area chart. Detail section. **Motion system** (§7.3): stream canvas, result reveal, micro-interactions, reduced-motion mode, performance guard. Dark and light theme toggle. | Scoring unit tests match the Cloudflare SDK. 60 fps on a mid-range phone. A `quick` run with animation on and off gives results within 5%. |
 | M3 | HTTP mode | `__down`/`__up`, the client HTTP engine, the transport toggle | WebSocket and HTTP results within 10% of each other on a wired LAN |
 | M4 | Packet loss (WebRTC) | str0m endpoint on a single UDP port, signalling over `/ws/control`, client DataChannel engine, a graceful "unavailable" state | netem 1% loss is measured as 1% ± 0.5%. Works with `--network host` and with bridge mode plus `SPEEDTEST_PUBLIC_IP`. |
 | M5 | History, labels and compare | SQLite storage, run CRUD API, **auto-save**, **prefilled labels** (last-used, or `<device> · <date>`), label chips, device ID and name, `/history` grouped by label, `/compare` with deltas, `/runs/{id}`, export, retention, view transitions | Runs persist across restarts. A first-time user can run, save and compare two rooms **without typing anything**. Comparing 3 labels works on mobile. |
@@ -1145,7 +1154,7 @@ None at the moment.
 | Visual style | Monochrome, light-first look, with a derived dark theme. IBM Plex Mono + Inter (OFL). Our own copy (§7.1, §7.2, §7.5). |
 | Multi-device | Live presence over `/ws/control`, synchronized group tests, overlap flagging (§5.11, §7.11) |
 | Dependencies | Latest stable releases. Leptos 0.9 adopted once stable (§4.1). |
-| Motion | Packet flow, count-up, live chart, phase timeline, result reveal, view transitions (§7.3) |
+| Motion | Stream, count-up, throughput chart, phase strip, result reveal, view transitions (§7.3) |
 | PWA | Yes. Full install and offline support over HTTPS (§7.9). |
 | Parallel streams | 1 stream for `quick` and `standard` (Cloudflare-like, reflects single-flow behavior); `extended` uses 4 for its largest transfers. Users can change it in settings (1–8). |
 | WebRTC library | **str0m** (ICE-lite, one UDP port). In testing, it handled 1000 unreliable messages at 10 per 10 ms with 0 loss and no head-of-line blocking, and measured 2.0% with 2% injected loss. |

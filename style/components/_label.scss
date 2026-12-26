@@ -7,6 +7,32 @@
 	max-width: 100%;
 }
 
+// On the test page the picker sits at the right edge, below the buttons.
+.hero-top .label-picker {
+	position: relative;
+	justify-content: flex-end;
+
+	.label-editor {
+		position: absolute;
+		z-index: 20;
+		top: 0;
+		right: 0;
+		width: min(420px, calc(100vw - 2 * var(--space-8)));
+	}
+
+	@media (max-width: 760px) {
+		justify-content: stretch;
+
+		.label-button {
+			max-width: 100%;
+		}
+
+		.label-editor {
+			width: 100%;
+		}
+	}
+}
+
 .label-button {
 	display: inline-flex;
 	align-items: center;
@@ -84,9 +110,9 @@
 	display: flex;
 	flex-wrap: wrap;
 	align-items: center;
-	justify-content: center;
 	gap: var(--space-2);
-	min-height: 32px;
+	min-height: 36px;
+	margin-top: var(--space-1);
 	color: var(--color-text-muted);
 	font-size: var(--text-sm);
 

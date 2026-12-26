@@ -12,17 +12,12 @@
 //! member's run, the server's result) is driven from here too, so it keeps
 //! going whichever page is open.
 
-use std::collections::HashMap;
-
 use leptos::prelude::*;
 use uuid::Uuid;
 
 use crate::components::charts::Series;
 use crate::model::protocol::{GroupState, Peer, PeerState, Phase};
 use crate::model::result::GroupResult;
-
-/// Samples kept per device for the Devices panel sparklines.
-pub const SPARK_POINTS: usize = 40;
 
 // ---------------------------------------------------------------------------------------------
 // Pure helpers
@@ -95,9 +90,13 @@ pub fn slot_of(order: &[Uuid], id: Uuid) -> Series {
     Series::slot(order.iter().position(|x| *x == id).unwrap_or(0))
 }
 
-/// "Even split" / "Uneven split" for a Jain's fairness index (SPEC §5.11).
+/// A Jain's fairness index from here on is an "Even split" (SPEC §5.11). At 0.9, one of five
+/// devices can have a third of the others' speed.
+pub const EVEN_FROM: f64 = 0.95;
+
+/// "Even split" / "Uneven split" for a Jain's fairness index.
 pub fn fairness_label(index: f64) -> &'static str {
-    if index >= 0.9 {
+    if index >= EVEN_FROM {
         "Even split"
     } else {
         "Uneven split"
@@ -163,13 +162,13 @@ pub struct PresenceCtx {
     pub peers: RwSignal<Vec<Peer>>,
     /// Hidden devices that are testing.
     pub hidden_active: RwSignal<u32>,
-    /// Recent rates per device (oldest first), for sparklines.
-    pub spark: RwSignal<HashMap<Uuid, Vec<f64>>>,
     /// Color order of sessions (see [`slot_of`]).
     pub order: RwSignal<Vec<Uuid>>,
     /// The label the next run is saved with (shared with the test page).
     pub label: RwSignal<String>,
     pub invite: RwSignal<Option<Invite>>,
+    /// The open page shows the invite itself, so the toast stays away.
+    pub invite_on_page: RwSignal<bool>,
     pub group: RwSignal<Option<GroupView>>,
     pub stage: RwSignal<GroupStage>,
     /// This device's current phase in a group test.
@@ -200,10 +199,10 @@ impl PresenceCtx {
             session: RwSignal::new(None),
             peers: RwSignal::new(Vec::new()),
             hidden_active: RwSignal::new(0),
-            spark: RwSignal::new(HashMap::new()),
             order: RwSignal::new(Vec::new()),
             label: RwSignal::new(String::new()),
             invite: RwSignal::new(None),
+            invite_on_page: RwSignal::new(false),
             group: RwSignal::new(None),
             stage: RwSignal::new(GroupStage::Idle),
             group_phase: RwSignal::new(Phase::Idle),
@@ -407,23 +406,6 @@ mod imp {
             PresenceEvent::Peers(peers, hidden) => {
                 ctx.order
                     .update(|o| extend_order(o, peers.iter().map(|p| p.id)));
-                ctx.spark.update(|map| {
-                    map.retain(|id, _| peers.iter().any(|p| p.id == *id));
-                    for p in &peers {
-                        match peer_rate(&p.state) {
-                            Some(r) => {
-                                let v = map.entry(p.id).or_default();
-                                v.push(r);
-                                if v.len() > SPARK_POINTS {
-                                    v.remove(0);
-                                }
-                            }
-                            None => {
-                                map.remove(&p.id);
-                            }
-                        }
-                    }
-                });
                 ctx.peers.set(peers);
                 ctx.hidden_active.set(hidden);
             }
@@ -634,7 +616,8 @@ mod tests {
     #[test]
     fn fairness_labels() {
         assert_eq!(fairness_label(1.0), "Even split");
-        assert_eq!(fairness_label(0.9), "Even split");
+        assert_eq!(fairness_label(0.95), "Even split");
+        assert_eq!(fairness_label(0.9), "Uneven split");
         assert_eq!(fairness_label(0.62), "Uneven split");
     }
 

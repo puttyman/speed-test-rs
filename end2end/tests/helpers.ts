@@ -54,12 +54,14 @@ export async function setup(
 }
 
 /**
- * Starts a run. Other tests run in parallel against the same server, so the
- * "others are testing" prompt may appear: answer "Test anyway".
+ * Starts a run. Other tests run in parallel against the same server, so this one may be
+ * invited to a group test, or wait for another device: answer "Not now" and "Test anyway".
  */
 export async function startRun(page: Page) {
+  const notNow = page.locator(".hero-buttons button", { hasText: "Not now" });
+  if (await notNow.isVisible()) await notNow.click();
   await page.locator(".start-button").click();
-  const anyway = page.locator(".busy-prompt button", { hasText: "Test anyway" });
+  const anyway = page.locator(".test-anyway");
   const stop = page.locator(".start-button", { hasText: "Stop" });
   const again = page.locator(".start-button", { hasText: "Test again" });
   await expect(stop.or(anyway).or(again).first()).toBeVisible({ timeout: 10_000 });

@@ -68,13 +68,18 @@ test("a timed run counts down and reports peak and average", async ({ page, requ
   await done;
   expect(Date.now() - started).toBeLessThan(20_000);
 
-  // Tiles: peak and average.
-  const down = page.locator('.metric-tile[aria-label="Download"] .metric-detail');
-  const up = page.locator('.metric-tile[aria-label="Upload"] .metric-detail');
+  // The strip: peak and average.
+  const down = page.locator('.phase-cell[data-phase="Download"] .phase-detail');
+  const up = page.locator('.phase-cell[data-phase="Upload"] .phase-detail');
   await expect(down).toHaveText(/^Peak [\d.,]+ · Avg [\d.,]+ (Mbps|Gbps|kbps|MB\/s|GB\/s|kB\/s)$/);
   await expect(up).toHaveText(/^Peak [\d.,]+ · Avg /);
   // Every phase is done.
-  await expect(page.locator(".timeline-step.is-done")).toHaveCount(4);
+  await expect(page.locator(".phase-cell.is-done")).toHaveCount(4);
+
+  // The stream made room for the throughput chart.
+  await expect(page.locator(".stage-chart .chart-svg .series-download")).not.toHaveCount(0);
+  await expect(page.locator(".stage-chart .chart-svg .series-upload")).not.toHaveCount(0);
+  await expect(page.locator(".stage")).toHaveCount(0);
 
   // The saved run carries the new summary fields and a throughput series.
   await expect(page.locator(".save-notice .saved")).toBeVisible({ timeout: 10_000 });
@@ -111,16 +116,18 @@ test("the organizer picks the group test length", async ({ browser }) => {
   await expect(host.page.locator(".device-card", { hasText: `Guest ${id}` })).toBeVisible({ timeout: 5_000 });
 
   await host.page.locator(".devices button", { hasText: "Test together" }).click();
-  const bar = host.page.locator(".group-bar");
-  await expect(bar).toBeVisible();
-  await expect(bar.locator("#group-length")).toHaveAttribute("aria-valuetext", "4 s");
+  await expect(host.page.locator("#group-length")).toHaveAttribute("aria-valuetext", "4 s");
 
   // The invite says how long.
-  const toast = guest.page.locator(".invite-toast", { hasText: `Host ${id}` });
-  await expect(toast).toContainText("Test together · 4 s each way", { timeout: 5_000 });
-  await toast.locator(".toast-action", { hasText: "Join" }).click();
-  await expect(guest.page.locator(".group-bar")).toContainText("4 s each way");
-  await expect(host.page.locator(".member-chip")).toHaveCount(2);
+  const caption = guest.page.locator(".hero-caption");
+  await expect(guest.page.locator("h1")).toHaveText(`Host ${id} wants to test together`, {
+    timeout: 5_000,
+  });
+  await expect(caption).toContainText("4 s download, then 4 s upload");
+  await guest.page.locator(".invite-join").click();
+  await expect(guest.page.locator("h1")).toHaveText(`Waiting for Host ${id} to start`);
+  await expect(caption).toContainText("4 s download, then 4 s upload");
+  await expect(host.page.locator(".lane-note", { hasText: /Host|Joined/ })).toHaveCount(2);
   const captions = [await recordCaptions(host.page), await recordCaptions(guest.page)];
   await host.page.locator(".group-start").click();
 

@@ -1,14 +1,14 @@
-//! Motion (SPEC §7.3): count-up tweens, the packet-flow canvas and the result
+//! Motion (SPEC §7.3): count-up tweens, the stream canvas and the result
 //! reveal. Animation only ever *reads* signals fed by the engine; nothing here
 //! is awaited by measurement code.
 
 pub mod count_up;
-pub mod packet_flow;
 pub mod reveal;
+pub mod stream;
 
 pub use count_up::{CountUp, use_count_up};
-pub use packet_flow::{FlowMode, OtherFlow, PacketFlow};
 pub use reveal::reveal_style;
+pub use stream::{FlowLane, FlowMode, StreamCanvas};
 
 /// A `requestAnimationFrame` loop that runs `frame(timestamp_ms)` until it
 /// returns `false` or the returned flag is set to `false`.

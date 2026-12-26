@@ -133,7 +133,10 @@ pub fn RunPage() -> impl IntoView {
                         <ResultTiles result=result/>
                         <ThroughputCard result=result/>
                         <div class="card-row">
-                            <QualityCard scores=Signal::derive(move || result.with(|r| r.as_ref().map(|r| r.scores)))/>
+                            <QualityCard
+                                scores=Signal::derive(move || result.with(|r| r.as_ref().map(|r| r.scores)))
+                                summary=Signal::derive(move || result.with(|r| r.as_ref().map(|r| r.summary)))
+                            />
                             <RunInfoCard result=r.clone()/>
                         </div>
                         <ResultDetails

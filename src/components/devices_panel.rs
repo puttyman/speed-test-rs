@@ -1,15 +1,14 @@
-//! The Devices panel (SPEC §7.11): every browser with the app open on this
-//! server, with its state and live speed, and the "Test together" controls.
+//! The Devices row (SPEC §7.11): every browser with the app open on this
+//! server, with its state and live speed, and the "Test together" button.
 
 use leptos::prelude::*;
 use uuid::Uuid;
 
-use super::charts::Sparkline;
 use super::icons;
-use super::length_slider::{LengthSlider, format_length};
-use super::presence::{GroupView, peer_phase, peer_rate, use_presence};
+use super::length_slider::format_length;
+use super::presence::{peer_phase, peer_rate, use_presence};
 use crate::components::phase_timeline::PHASES;
-use crate::model::protocol::{GroupState, Peer, Phase};
+use crate::model::protocol::{Peer, Phase};
 use crate::model::units::format_rate;
 use crate::ui_state::use_ui_state;
 
@@ -94,16 +93,10 @@ pub fn DevicesPanel(
         let peer = Memo::new(move |_| shown.with(|s| s.iter().find(|(p, _)| p.id == id).cloned()));
         let leaving = move || peer.with(|p| p.as_ref().is_some_and(|(_, l)| *l));
         let get = move || peer.with(|p| p.as_ref().map(|(p, _)| p.clone()));
-        let color = move || presence.color(id);
         let testing = move || get().is_some_and(|p| peer_phase(&p.state).is_some());
-        let spark = Signal::derive(move || {
-            presence
-                .spark
-                .with(|m| m.get(&id).cloned().unwrap_or_default())
-        });
         view! {
             <li
-                class=move || format!("device-card {}", color().class())
+                class=move || format!("device-card {}", presence.color(id).class())
                 class:is-you=move || get().is_some_and(|p| p.is_you)
                 class:is-testing=testing
                 class:is-leaving=leaving
@@ -111,206 +104,87 @@ pub fn DevicesPanel(
                 <span class="device-icon" aria-hidden="true">
                     {move || get().map(|p| icons::device_kind(p.device_kind))}
                 </span>
-                <div class="device-main">
-                    <p class="device-name">
-                        <span class="device-name-text">
-                            {move || get().map(|p| p.device_name).unwrap_or_default()}
-                        </span>
-                        {move || {
-                            get().filter(|p| p.is_you).map(|_| view! { <span class="you-tag">"You"</span> })
-                        }}
-                    </p>
-                    <p class="device-label">
-                        {move || get().and_then(|p| p.label).unwrap_or_else(|| "No label".into())}
-                    </p>
-                </div>
-                <div class="device-state">
-                    {move || match get().and_then(|p| peer_phase(&p.state).map(|ph| (ph, peer_rate(&p.state)))) {
-                        None => view! { <span class="device-idle">"Idle"</span> }.into_any(),
-                        Some((phase, rate)) => {
+                <span class="device-name">
+                    {move || get().map(|p| p.device_name).unwrap_or_default()}
+                </span>
+                {move || {
+                    get().filter(|p| p.is_you).map(|_| view! { <span class="you-tag">"You"</span> })
+                }}
+                {move || {
+                    let p = get()?;
+                    Some(match peer_phase(&p.state) {
+                        None => view! { <span class="device-label">{p.label?}</span> }.into_any(),
+                        Some(phase) => {
                             let speed = matches!(phase, Phase::Download | Phase::Upload)
                                 .then(|| {
-                                    let (v, u) = format_rate(rate.unwrap_or(0.0), ui.units.get());
+                                    let (v, u) = format_rate(
+                                        peer_rate(&p.state).unwrap_or(0.0),
+                                        ui.units.get(),
+                                    );
                                     format!("{v} {u}")
                                 });
                             view! {
-                                <span class="device-phase">
-                                    <span class="live-dot" aria-hidden="true"></span>
-                                    {format!("Testing · {}", phase_title(phase))}
-                                </span>
+                                <span class="live-dot" aria-hidden="true"></span>
+                                <span class="device-phase">{phase_title(phase)}</span>
                                 {speed.map(|s| view! { <span class="device-speed">{s}</span> })}
                             }
                                 .into_any()
                         }
-                    }}
-                    <div class="device-spark" class:is-visible=testing>
-                        {move || view! { <Sparkline values=spark series=color()/> }}
-                    </div>
-                </div>
+                    })
+                }}
             </li>
         }
     };
 
     view! {
         <Show when=move || presence.enabled.get()>
-            <section
-                class="devices"
-                class:is-collapsed=move || alone.get() && !in_group.get()
-                aria-labelledby="devices-title"
-            >
-                <header class="devices-head">
-                    <h2 id="devices-title" class="devices-title">
-                        <span class="presence-dot" class:is-on=move || presence.connected.get()></span>
-                        {move || {
-                            if !presence.connected.get() {
-                                "Connecting to the server…".to_string()
-                            } else if alone.get() && !in_group.get() {
-                                "Only this device is connected".to_string()
-                            } else {
-                                let n = others.get() + 1;
-                                format!("{n} devices on this server")
-                            }
-                        }}
-                    </h2>
-                    <Show when=move || can_invite.get()>
-                        <button
-                            type="button"
-                            class="pill-button pill-sm pill-ghost"
-                            on:click=move |_| presence.create_group(untrack(|| ui.group_length()))
-                        >
-                            {icons::users()}
-                            "Test together"
-                        </button>
-                    </Show>
-                </header>
-                {move || presence.group.get().filter(|g| g.state == GroupState::Forming).map(|g| view! { <GroupBar group=g/> })}
-                <Show when=move || !(alone.get() && !in_group.get())>
+            <section class="devices" aria-labelledby="devices-title">
+                <h2 id="devices-title" class="devices-title">
+                    <span class="presence-dot" class:is-on=move || presence.connected.get()></span>
+                    {move || {
+                        if !presence.connected.get() {
+                            "Connecting to the server…".to_string()
+                        } else if alone.get() {
+                            "Only this device is connected".to_string()
+                        } else {
+                            format!("{} devices here", others.get() + 1)
+                        }
+                    }}
+                </h2>
+                <Show when=move || !alone.get()>
                     <ul class="device-list" aria-label="Devices">
                         <For each=move || shown.with(|s| s.iter().map(|(p, _)| p.id).collect::<Vec<_>>()) key=|id| *id let:id>
                             {card(id)}
                         </For>
+                        {move || {
+                            let n = hidden.get();
+                            (n > 0)
+                                .then(|| {
+                                    view! {
+                                        <li class="hidden-note">
+                                            {if n == 1 {
+                                                "1 hidden device testing".to_string()
+                                            } else {
+                                                format!("{n} hidden devices testing")
+                                            }}
+                                        </li>
+                                    }
+                                })
+                        }}
                     </ul>
                 </Show>
-                {move || {
-                    let n = hidden.get();
-                    (n > 0)
-                        .then(|| {
-                            view! {
-                                <p class="hidden-note">
-                                    {if n == 1 {
-                                        "1 hidden device testing".to_string()
-                                    } else {
-                                        format!("{n} hidden devices testing")
-                                    }}
-                                </p>
-                            }
-                        })
-                }}
+                <Show when=move || can_invite.get()>
+                    <button
+                        type="button"
+                        class="pill-button pill-ghost devices-invite"
+                        on:click=move |_| presence.create_group(untrack(|| ui.group_length()))
+                    >
+                        {icons::users()}
+                        "Test together"
+                    </button>
+                </Show>
             </section>
         </Show>
-    }
-}
-
-/// The forming group: members so far and Start (host) or a waiting note.
-#[component]
-fn GroupBar(group: GroupView) -> impl IntoView {
-    let presence = use_presence();
-    let me = presence.session.get_untracked();
-    let host = Some(group.host) == me;
-    let n = group.members.len();
-    let host_name = group
-        .members
-        .iter()
-        .find(|m| m.id == group.host)
-        .map(|m| m.device_name.clone())
-        .unwrap_or_else(|| "the host".into());
-    let server_length = group.direction_ms;
-    // The host's pick in this lobby, else the group's length.
-    let length = Signal::derive(move || {
-        presence
-            .group_length
-            .get()
-            .or(server_length)
-            .unwrap_or(10_000)
-    });
-    view! {
-        <div class="group-bar" role="group" aria-label="Test together">
-            <div class="group-bar-text">
-                <p class="group-bar-title">
-                    {if host {
-                        if n < 2 {
-                            "Invite sent. Waiting for devices to join…".to_string()
-                        } else {
-                            format!("{n} devices ready to test together")
-                        }
-                    } else {
-                        format!("Joined. Waiting for {host_name} to start…")
-                    }}
-                </p>
-                {if host {
-                    view! {
-                        <div class="group-length">
-                            <label class="group-length-label" for="group-length">
-                                "Length"
-                            </label>
-                            <LengthSlider
-                                id="group-length"
-                                value=length
-                                on_change=Callback::new(move |ms| presence.group_length.set(Some(ms)))
-                            />
-                            <span class="group-length-note">"each way"</span>
-                        </div>
-                    }
-                        .into_any()
-                } else {
-                    view! {
-                        <p class="group-length-note">
-                            {move || format!("{} each way", format_length(length.get()))}
-                        </p>
-                    }
-                        .into_any()
-                }}
-                <ul class="member-chips">
-                    {group
-                        .members
-                        .iter()
-                        .map(|m| {
-                            let color = presence.color(m.id);
-                            let you = Some(m.id) == me;
-                            view! {
-                                <li class=format!("member-chip {}", color.class())>
-                                    <span class="key-dot" aria-hidden="true"></span>
-                                    {m.device_name.clone()}
-                                    {you.then_some(" (you)")}
-                                </li>
-                            }
-                        })
-                        .collect_view()}
-                </ul>
-            </div>
-            <div class="group-bar-actions">
-                {host
-                    .then(|| {
-                        view! {
-                            <button
-                                type="button"
-                                class="pill-button pill-sm group-start"
-                                disabled=n < 2
-                                on:click=move |_| presence.start_group()
-                            >
-                                "Start"
-                            </button>
-                        }
-                    })}
-                <button
-                    type="button"
-                    class="pill-button pill-sm pill-ghost"
-                    on:click=move |_| presence.leave_group()
-                >
-                    {if host { "Cancel" } else { "Leave" }}
-                </button>
-            </div>
-        </div>
     }
 }
 
@@ -330,9 +204,11 @@ pub fn InviteToast() -> impl IntoView {
     });
     view! {
         {move || {
+            // The test page shows an invite itself, unless a run or its result is there.
             presence
                 .invite
                 .get()
+                .filter(|_| !presence.invite_on_page.get())
                 .map(|inv| {
                     let navigate = navigate.clone();
                     let group = inv.group;

@@ -1,9 +1,12 @@
-//! Network quality (SPEC §5.9, §7.4): one status badge per use case. The
-//! badge carries the class name as text, not just color.
+//! Network quality (SPEC §5.9, §7.4): one status badge per use case, with the
+//! measurement behind it. The badge carries the class name as text, not just
+//! color.
 
 use leptos::prelude::*;
 
 use super::motion::reveal_style;
+use super::verdict::quality_reasons;
+use crate::model::result::Summary;
 use crate::model::scores::{Classification, Score, Scores};
 use crate::model::units::PLACEHOLDER;
 
@@ -32,18 +35,29 @@ pub fn StatusBadge(#[prop(into)] class: Signal<Option<Classification>>) -> impl 
 }
 
 #[component]
-pub fn QualityCard(#[prop(into)] scores: Signal<Option<Scores>>) -> impl IntoView {
+pub fn QualityCard(
+    #[prop(into)] scores: Signal<Option<Scores>>,
+    /// The run's measurements, shown as the reason for each class.
+    #[prop(into)]
+    summary: Signal<Option<Summary>>,
+) -> impl IntoView {
+    let reasons = Memo::new(move |_| summary.with(|s| s.as_ref().map(quality_reasons)));
     let row =
         |name: &'static str, hint: &'static str, pick: fn(&Scores) -> Option<Score>, i: usize| {
             let class =
                 Signal::derive(move || scores.get().and_then(|s| pick(&s)).map(|s| s.class));
+            let why = move || {
+                reasons
+                    .with(|r| r.as_ref().and_then(|r| r[i].clone()))
+                    .unwrap_or_else(|| hint.to_string())
+            };
             view! {
                 <li>
                     <div class="quality-name">
                         <span>{name}</span>
-                        <span class="quality-hint">{hint}</span>
+                        <span class="quality-hint">{why}</span>
                     </div>
-                    <span class="badge-flip reveal" style=reveal_style(i)>
+                    <span class="badge-flip reveal" style=reveal_style(i + 2)>
                         <StatusBadge class=class/>
                     </span>
                 </li>
@@ -53,9 +67,9 @@ pub fn QualityCard(#[prop(into)] scores: Signal<Option<Scores>>) -> impl IntoVie
         <section class="card quality-card" aria-labelledby="quality-title">
             <h2 id="quality-title" class="card-title">"Network quality"</h2>
             <ul class="quality-list">
-                {row("Video streaming", "Download, latency and loss", |s| s.streaming, 5)}
-                {row("Online gaming", "Latency, loss and load", |s| s.gaming, 6)}
-                {row("Video chatting", "Latency, jitter and loss", |s| s.rtc, 7)}
+                {row("Video streaming", "Download, latency and loss", |s| s.streaming, 0)}
+                {row("Online gaming", "Latency, loss and load", |s| s.gaming, 1)}
+                {row("Video calls", "Latency, jitter and loss", |s| s.rtc, 2)}
             </ul>
             {move || {
                 scores

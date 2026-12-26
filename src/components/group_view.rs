@@ -1,17 +1,17 @@
-//! "Test together" views (SPEC §7.11): the countdown, one live lane per
-//! member during the test, and the server-computed group result (stacked
-//! throughput over time, aggregate, shares, fairness, bottleneck warning).
+//! "Test together" (SPEC §7.11): progress through the group's plan and the
+//! server-computed group result (stacked throughput over time, aggregate,
+//! shares, fairness, bottleneck warning). The live lanes are the test page's
+//! [`super::stage`].
 
 use leptos::prelude::*;
 use uuid::Uuid;
 
 use super::charts::{Series, StackLayer, StackedArea};
-use super::devices_panel::phase_title;
 use super::icons;
 use super::motion::reveal_style;
-use super::presence::{GroupStage, countdown_digit, fairness_label, peer_phase, use_presence};
+use super::presence::{EVEN_FROM, fairness_label, use_presence};
 use crate::model::profile::Direction;
-use crate::model::protocol::PeerState;
+use crate::model::protocol::{PeerState, Phase};
 use crate::model::result::{GroupMember, GroupResult};
 use crate::model::units::{PLACEHOLDER, format_ms, format_rate};
 use crate::ui_state::use_ui_state;
@@ -117,119 +117,6 @@ pub fn share_text(share: Option<f64>) -> String {
     )
 }
 
-// ---------------------------------------------------------------------------------------------
-// Live: countdown and lanes
-// ---------------------------------------------------------------------------------------------
-
-/// The 3-2-1 overlay shown during a group countdown.
-#[component]
-pub fn Countdown() -> impl IntoView {
-    let presence = use_presence();
-    let digit = Memo::new(move |_| match presence.stage.get() {
-        GroupStage::Countdown { starts_at } => countdown_digit(starts_at - presence.clock.get()),
-        _ => None,
-    });
-    view! {
-        {move || {
-            digit
-                .get()
-                .map(|d| {
-                    view! {
-                        <div class="countdown" role="timer" aria-live="assertive">
-                            <span class="countdown-label">"Starting together in"</span>
-                            // Keyed by the digit so each one animates in.
-                            <span class="countdown-digit" data-digit=d.to_string()>
-                                {d.to_string()}
-                            </span>
-                        </div>
-                    }
-                })
-        }}
-    }
-}
-
-/// One lane per member: live bar and speed (from the server's counters).
-#[component]
-pub fn GroupLanes() -> impl IntoView {
-    let presence = use_presence();
-    let ui = use_ui_state();
-    // The bars share a scale that only grows during the test.
-    let scale = RwSignal::new(1e6_f64);
-    let lanes = Memo::new(move |_| {
-        let members = presence.group_members.get();
-        let peers = presence.peers.get();
-        members
-            .into_iter()
-            .map(|m| {
-                let live = peers.iter().find(|p| p.id == m.id);
-                let state = live.map(|p| p.state).unwrap_or_default();
-                let rate = match state {
-                    PeerState::Testing {
-                        down_bps, up_bps, ..
-                    } => down_bps + up_bps,
-                    PeerState::Idle => 0.0,
-                };
-                (m, state, rate, live.is_none())
-            })
-            .collect::<Vec<_>>()
-    });
-    Effect::new(move |_| {
-        let max = lanes.with(|l| l.iter().map(|x| x.2).fold(0.0, f64::max));
-        if max > scale.get_untracked() {
-            scale.set(max * 1.15);
-        }
-    });
-    let me = presence.session;
-    view! {
-        <section class="card lanes-card" aria-label="Devices testing together">
-            <ul class="lanes">
-                {move || {
-                    lanes
-                        .get()
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (m, state, rate, gone))| {
-                            let color = Series::slot(i);
-                            let pct = (rate / scale.get() * 100.0).clamp(0.0, 100.0);
-                            let (v, u) = if peer_phase(&state).is_some() {
-                                format_rate(rate, ui.units.get())
-                            } else {
-                                (PLACEHOLDER.to_string(), "")
-                            };
-                            let phase = peer_phase(&state)
-                                .map_or_else(
-                                    || if gone { "Disconnected" } else { "Waiting" }.to_string(),
-                                    |p| phase_title(p).to_string(),
-                                );
-                            let you = me.get() == Some(m.id);
-                            view! {
-                                <li class=format!("lane {}", color.class()) class:is-gone=gone>
-                                    <div class="lane-head">
-                                        <span class="key-dot" aria-hidden="true"></span>
-                                        <span class="lane-name">
-                                            {m.device_name.clone()}
-                                            {you.then(|| view! { <span class="you-tag">"You"</span> })}
-                                        </span>
-                                        <span class="lane-phase">{phase}</span>
-                                        <span class="lane-speed">
-                                            <strong>{v}</strong>
-                                            " "
-                                            {u}
-                                        </span>
-                                    </div>
-                                    <div class="lane-track" aria-hidden="true">
-                                        <span class="lane-bar" style=format!("transform:scaleX({:.4})", pct / 100.0)></span>
-                                    </div>
-                                </li>
-                            }
-                        })
-                        .collect_view()
-                }}
-            </ul>
-        </section>
-    }
-}
-
 /// Total live throughput of the group's members (bps).
 pub fn use_group_total() -> Signal<Option<f64>> {
     let presence = use_presence();
@@ -242,10 +129,15 @@ pub fn use_group_total() -> Signal<Option<f64>> {
                 .iter()
                 .filter(|p| ids.contains(&p.id))
                 .map(|p| match p.state {
+                    // Not in the pause: the server's rates cover the last second, so
+                    // they are still falling there.
                     PeerState::Testing {
-                        down_bps, up_bps, ..
+                        phase: Phase::Download | Phase::Upload,
+                        down_bps,
+                        up_bps,
+                        ..
                     } => down_bps + up_bps,
-                    PeerState::Idle => 0.0,
+                    _ => 0.0,
                 })
                 .sum();
             (total > 0.0).then_some(total)
@@ -281,7 +173,7 @@ pub fn GroupResultView(result: GroupResult, #[prop(optional)] me: Option<Uuid>) 
 
     let fairness = move |label: &'static str, index: Option<f64>| {
         let pct = index.map_or(0.0, |i| (i * 100.0).clamp(0.0, 100.0));
-        let even = index.is_some_and(|i| i >= 0.9);
+        let even = index.is_some_and(|i| i >= EVEN_FROM);
         view! {
             <div class="fairness" class:is-even=even class:is-uneven=index.is_some() && !even>
                 <div class="fairness-head">
