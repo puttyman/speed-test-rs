@@ -1,4 +1,4 @@
-# CI for pull requests and main (SPEC §10.1, §12).
+# CI for pull requests (SPEC §10.1, §12). On main, release.yml runs it before every release.
 #
 # The Rust toolchain comes from rust-toolchain.toml (rustup is preinstalled on GitHub-hosted
 # runners). Third-party actions are pinned to full commit SHAs; Dependabot keeps them fresh.
@@ -6,11 +6,15 @@ name: CI
 
 on:
   pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
   # The release workflow runs the whole suite before it builds anything.
   workflow_call:
+    inputs:
+      ref:
+        description: "Commit to check; the caller's commit when empty"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -38,6 +42,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Install toolchain (rust-toolchain.toml)
         run: rustup toolchain install && rustup show active-toolchain
@@ -50,6 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Install toolchain (rust-toolchain.toml)
         run: rustup toolchain install && rustup show active-toolchain
@@ -76,6 +82,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Install toolchain (rust-toolchain.toml)
         run: rustup toolchain install && rustup show active-toolchain
@@ -93,6 +100,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Install toolchain (rust-toolchain.toml)
         run: rustup toolchain install && rustup show active-toolchain
@@ -136,6 +144,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Install toolchain (rust-toolchain.toml)
         run: |
