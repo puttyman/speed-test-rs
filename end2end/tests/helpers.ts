@@ -82,6 +82,30 @@ export async function savedRun(page: Page, label: string): Promise<string> {
   return body.runs[0].id as string;
 }
 
+/**
+ * Records every hero caption the page renders from now on; returns a function that reads them.
+ * Use it for text that is only shown for a while during a run: the transfers can keep a page
+ * (WebKit above all) too busy to answer Playwright's polling until the text is gone again.
+ */
+export async function recordCaptions(page: Page): Promise<() => Promise<string[]>> {
+  await page.evaluate(() => {
+    const seen: string[] = [];
+    (window as unknown as { __captions: string[] }).__captions = seen;
+    const record = () => {
+      const text = document.querySelector(".hero-caption")?.textContent ?? "";
+      if (text !== seen[seen.length - 1]) seen.push(text);
+    };
+    record();
+    new MutationObserver(record).observe(document.body, {
+      childList: true,
+      characterData: true,
+      subtree: true,
+    });
+  });
+  return () =>
+    page.evaluate(() => (window as unknown as { __captions: string[] }).__captions);
+}
+
 /** A new browser context ("device") with its own storage. */
 export async function newDevice(browser: Browser, name: string, label: string) {
   const ctx = await browser.newContext();

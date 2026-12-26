@@ -1104,7 +1104,7 @@ written; they haven't run on GitHub yet.
 | macOS/Windows release builds, Zig and qemu on GitHub runners, a full local `Dockerfile` build | Not run yet (no network for containers or macOS/Windows hosts in development) |
 | `tc netem` accuracy test (§12) | Not possible in the dev sandbox (no netem in the kernel). Loss was validated with a userspace relay instead. |
 | IPv6 listening | Code path exists. Untested (no IPv6 in the dev sandbox). |
-| Binary size | 23.9 MB (x86_64 musl, stripped, fat LTO) vs the 10–15 MB estimate. Two crypto stacks are linked: ring for rustls TLS and aws-lc for str0m DTLS. Moving rustls to aws-lc-rs would remove one. |
+| Binary size | 23.9 MB (x86_64 musl, stripped, fat LTO) vs the 10–15 MB estimate. Measured while two crypto stacks were linked (ring for rustls TLS, aws-lc for str0m DTLS); rustls now uses aws-lc-rs too, so only one is left. |
 | WASM size | 1.85 MB raw / about 485 KB Brotli (erased components, `wasm-opt -Oz`) |
 | `hash-files` | Off. Leptos 0.8 needs `hash.txt` next to the binary, which conflicts with single-file distribution. Assets use ETag revalidation instead. |
 | Peer `latency_ms` in presence | Always `None` (no client→server live latency report yet) |
