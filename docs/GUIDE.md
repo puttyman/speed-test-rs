@@ -376,9 +376,9 @@ Two build settings matter when you build by hand:
 
 Pull requests run [`ci.yml`](../.github/workflows/ci.yml): rustfmt, clippy (`ssr`, `hydrate`,
 `ssr,embed-assets`), tests, Playwright in Chromium, Firefox and WebKit, and a static
-x86_64 musl build with the smoke test. Tags `v*` run
-[`release.yml`](../.github/workflows/release.yml), which builds every target and the Docker
-image. See [CONTRIBUTING.md](../CONTRIBUTING.md) for the workflow.
+x86_64 musl build with the smoke test. Every merge to `main` runs
+[`release.yml`](../.github/workflows/release.yml), which publishes a new version: every target
+and the Docker image. See [CONTRIBUTING.md](../CONTRIBUTING.md) for the workflow.
 
 ## Architecture
 

@@ -904,7 +904,7 @@ Step 2 is a separate `cargo build`, so `rust-embed` always sees a finished `targ
 never races cargo-leptos. A `just dist` / `cargo xtask dist` recipe wraps both steps.
 `build.rs` fails the `embed-assets` build with a clear message if `target/site/pkg` is missing.
 
-**Release targets** (built in GitHub Actions on tags; `cross` or `cargo-zigbuild` for the
+**Release targets** (built in GitHub Actions on release; `cross` or `cargo-zigbuild` for the
 Linux cross targets):
 
 | Target triple | Platform | Notes |
@@ -919,7 +919,9 @@ Artifacts are named `speed-test-rs-<version>-<target>.tar.gz` (`.zip` on Windows
 `SHA256SUMS` file, attached to the GitHub Release.
 
 **Release workflow: hand-written GitHub Actions** (*decided 2026-10-10*). It gives full
-control over the two-step Leptos build. `.github/workflows/release.yml` runs on tags `v*`:
+control over the two-step Leptos build. `.github/workflows/release.yml` runs on every push to `main` (*since
+0.3.0*) and on tags `v*`. It first picks the version (the one in `Cargo.toml` if it has no tag
+yet, otherwise the next patch version, committed to `main`) and runs the whole CI suite:
 
 1. **`site`** (ubuntu): `cargo leptos build --release`, then uploads `target/site` as an artifact.
 2. **`binaries`**: a matrix over the targets above. Each job:

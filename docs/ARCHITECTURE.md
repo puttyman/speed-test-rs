@@ -179,10 +179,11 @@ included, is `no-cache` and revalidates cheaply with the ETag. The service worke
 
 - `ci.yml`: fmt, clippy for `ssr`, `hydrate` (wasm32) and `ssr,embed-assets`, tests,
   Playwright, and a static x86_64 musl build run through `scripts/smoke-binary.sh`.
-- `release.yml` (tags `v*`): builds the site once, then the server for every target with the
-  site embedded (Linux musl targets with `cargo-zigbuild`), smoke-tests the binaries the
-  runner can execute, packages archives with `SHA256SUMS`, and builds the multi-arch Docker
-  image from the same musl binaries (`Dockerfile.release`).
+- `release.yml` (every push to `main`, and tags `v*`): picks the version
+  (`scripts/release-version.sh`), runs `ci.yml`, builds the site once, then the server for
+  every target with the site embedded (Linux musl targets with `cargo-zigbuild`), smoke-tests
+  the binaries the runner can execute, packages archives with `SHA256SUMS`, and builds the
+  multi-arch Docker image from the same musl binaries (`Dockerfile.release`).
 - C code: SQLite (`libsqlite3-sys`, bundled) and aws-lc (`aws-lc-sys`, through str0m's DTLS)
   are compiled from source for each target. Zig is the C cross compiler for the musl targets;
   macOS and Windows use the runner's native toolchain (on Windows, aws-lc uses its bundled

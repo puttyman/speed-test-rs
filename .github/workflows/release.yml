@@ -1,11 +1,16 @@
 # Release pipeline (SPEC §10.1): prepare -> ci -> site -> binaries -> docker -> publish.
 #
-# Start it either way:
+# Every merge to main releases by itself: the version in Cargo.toml when it has no tag yet
+# (bump it in the pull request for a new minor or major version), otherwise the next patch
+# version, which `prepare` commits to main. Merges that arrive while a release is running go
+# out together in the next one.
+#
+# By hand, for example for a pre-release from a branch:
 # - push a tag `vX.Y.Z`, or
 # - Actions -> Release -> Run workflow, with version `X.Y.Z`: the tag `vX.Y.Z` is created on
 #   the selected branch's commit when the release is published.
 #
-# 0. prepare:  resolve the version and tag, check it matches Cargo.toml.
+# 0. prepare:  resolve the version, tag and commit; everything below builds that commit.
 # 0. ci:       the full CI suite (fmt, clippy, unit/integration tests, Playwright e2e in
 #              Chromium/Firefox/WebKit, musl build + smoke). Nothing is built if it fails.
 # 1. site:     build the WASM/JS/CSS front end once and upload target/site.
@@ -18,6 +23,7 @@ name: Release
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
     inputs:
@@ -48,19 +54,48 @@ jobs:
     name: Resolve version
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: write # commits the version bump to main
     outputs:
+      # Empty when there is nothing to release; every other job is skipped then.
       version: ${{ steps.v.outputs.version }}
       tag: ${{ steps.v.outputs.tag }}
       prerelease: ${{ steps.v.outputs.prerelease }}
+      sha: ${{ steps.v.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0 # with the tags
           persist-credentials: false
       - id: v
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+          if [ "$GITHUB_REF" = "refs/heads/main" ] && [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            # Release what main holds now, which may be newer than the commit that started
+            # this run. Pushes made with this token don't start workflows, so no loop.
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            # shellcheck disable=SC2016 # git expands it when it asks for the token
+            git config credential.helper '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
+            pushed=false
+            for _ in 1 2 3; do
+              git fetch --quiet --tags origin main
+              git checkout --quiet --force --detach origin/main
+              version=$(bash scripts/release-version.sh)
+              if [ -z "$version" ]; then
+                echo "::notice::main is already released."; exit 0
+              fi
+              if git diff --quiet; then pushed=true; break; fi
+              git commit --quiet --all --message "Release $version"
+              # Refused when someone merged in the meantime: start over from the new main.
+              if git push --quiet origin HEAD:main; then pushed=true; break; fi
+            done
+            if [ "$pushed" != "true" ]; then
+              echo "::error::Could not push the version bump to main."; exit 1
+            fi
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
             version="${INPUT_VERSION#v}"
           else
             version="${GITHUB_REF_NAME#v}"
@@ -77,17 +112,22 @@ jobs:
           fi
           prerelease=false
           case "$version" in *-*) prerelease=true ;; esac
+          sha=$(git rev-parse HEAD)
           {
             echo "version=$version"
             echo "tag=v$version"
             echo "prerelease=$prerelease"
+            echo "sha=$sha"
           } >> "$GITHUB_OUTPUT"
-          echo "Releasing v$version from $GITHUB_SHA (prerelease: $prerelease)"
+          echo "::notice::Releasing v$version from $sha (prerelease: $prerelease)"
 
   ci:
     name: CI
     needs: prepare
+    if: needs.prepare.outputs.version != ''
     uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.prepare.outputs.sha }}
 
   site:
     name: Build site
@@ -97,6 +137,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
       - name: Install toolchain (rust-toolchain.toml)
         run: rustup toolchain install && rustup show active-toolchain
@@ -168,6 +209,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
       - name: Version
         run: echo "VERSION=${{ needs.prepare.outputs.version }}" >> "$GITHUB_ENV"
@@ -246,6 +288,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
       - name: Version
         run: echo "VERSION=${{ needs.prepare.outputs.version }}" >> "$GITHUB_ENV"
@@ -290,6 +333,8 @@ jobs:
             type=semver,pattern={{version}},value=${{ needs.prepare.outputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ needs.prepare.outputs.tag }},enable=${{ needs.prepare.outputs.prerelease == 'false' }}
             type=raw,value=latest,enable=${{ needs.prepare.outputs.prerelease == 'false' }}
+          labels: |
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.sha }}
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -332,9 +377,9 @@ jobs:
       - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           generate_release_notes: true
-          # Creates the tag on this commit when the run was started by hand.
+          # Creates the tag on the released commit, unless a pushed tag started the run.
           tag_name: ${{ needs.prepare.outputs.tag }}
-          target_commitish: ${{ github.sha }}
+          target_commitish: ${{ needs.prepare.outputs.sha }}
           name: speed-test-rs ${{ needs.prepare.outputs.version }}
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
           fail_on_unmatched_files: true

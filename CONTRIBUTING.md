@@ -54,15 +54,27 @@ Clippy runs with `-D warnings`. Without `just`, the commands are in the `justfil
 
 ## Releasing (maintainers)
 
-1. Update `version` in `Cargo.toml` (and `Cargo.lock`), commit and push to `main`.
-2. Start the release: **Actions → Release → Run workflow** with the version (`X.Y.Z`), or push
-   a tag `vX.Y.Z`.
-3. `release.yml` first runs the whole CI suite (lint, unit and integration tests, Playwright
-   e2e in Chromium, Firefox and WebKit, musl smoke test). Only if it passes does it build every
-   target, the Docker image (`puttyman/speed-test-rs:X.Y.Z` on Docker Hub, when the
+Every merge to `main` is released by `release.yml`, without any further step:
+
+1. It picks the version (`scripts/release-version.sh`): the one in `Cargo.toml` if it has no
+   tag yet, otherwise the next patch version, which it commits to `main` as "Release X.Y.Z".
+   For a new minor or major version, change `version` in `Cargo.toml` (and `Cargo.lock`) in
+   your pull request.
+2. It runs the whole CI suite (lint, unit and integration tests, Playwright e2e in Chromium,
+   Firefox and WebKit, musl smoke test). Only if it passes does it build every target, the
+   Docker image (`puttyman/speed-test-rs:X.Y.Z` on Docker Hub, when the
    `DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN` secrets are set, and `ghcr.io/puttyman/speed-test-rs`,
-   plus `X.Y` and `latest`) and the GitHub Release with `SHA256SUMS`, creating the tag if
-   needed. Versions with a `-` (e.g. `0.2.0-rc.1`) are published as pre-releases.
+   plus `X.Y` and `latest`) and the GitHub Release with `SHA256SUMS` and the tag `vX.Y.Z`.
+
+Merges that arrive while a release is running go out together in the next one. If a release
+fails, re-run it, or merge the fix: the version is used again as long as it has no tag.
+
+`main` must accept pushes from GitHub Actions for the version commit. If you protect the
+branch, allow that.
+
+For a pre-release, set a version with a `-` (e.g. `0.4.0-rc.1`) on a branch, then use
+**Actions → Release → Run workflow** on that branch with the same version, or push its tag.
+Pre-releases don't move `latest`.
 
 ## License
 
