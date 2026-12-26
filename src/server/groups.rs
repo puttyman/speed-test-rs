@@ -14,13 +14,15 @@
 //!    `Conflict`, an unknown group `NotFound`.
 //! 3. `GroupLeave` (or the last control socket of a member closing) → the member leaves;
 //!    remaining members and the leaver get `GroupUpdate`. When the host leaves a forming or
-//!    starting group, the group is `Cancelled`. Once the group is `Running`, a member who
+//!    starting group, the group is `Cancelled`; for a forming group every control socket gets
+//!    that update, because they were all invited. Once the group is `Running`, a member who
 //!    leaves (host included) is only marked incomplete, so the others' measurement survives.
 //! 4. `GroupStart{direction_ms?}` (host only, `Conflict` otherwise; at least
 //!    [`MIN_MEMBERS`] members; a `direction_ms` replaces the group's length, same clamp) →
 //!    every member gets `GroupStart{group, starts_in_ms: 3000, plan}` (`Profile::concurrent_for`
 //!    with the group's length)
-//!    and `GroupUpdate{state: Starting}`; at the start instant the state becomes `Running`
+//!    and `GroupUpdate{state: Starting}` (sent to every control socket, which ends the
+//!    invite); at the start instant the state becomes `Running`
 //!    (another `GroupUpdate`).
 //! 5. During the plan the server samples every member session's byte counters every
 //!    [`SAMPLE_INTERVAL`](super::sessions::SAMPLE_INTERVAL). Windows are aligned from the
@@ -305,7 +307,7 @@ impl Groups {
     fn leave_group(&self, g: &mut Group, session: Uuid) -> Vec<(Uuid, ServerMsg)> {
         match g.state {
             GroupState::Forming | GroupState::Starting if session == g.host => {
-                let recipients: Vec<Uuid> = g.current_members().collect();
+                let recipients = self.cancel_recipients(g);
                 self.cancel(g);
                 self.updates(g, &recipients)
             }
@@ -319,6 +321,28 @@ impl Groups {
             }
             GroupState::Finished | GroupState::Cancelled => Vec::new(),
         }
+    }
+
+    /// Every session with a control socket: they all got the invite.
+    fn everyone(&self) -> Vec<Uuid> {
+        self.inner
+            .registry
+            .control_senders()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// Who hears that `g` is cancelled: its members, and while it is still forming
+    /// everyone who was invited, so no page keeps offering to join.
+    fn cancel_recipients(&self, g: &Group) -> Vec<Uuid> {
+        let mut to: Vec<Uuid> = g.current_members().collect();
+        if g.state == GroupState::Forming {
+            to.extend(self.everyone());
+            to.sort_unstable();
+            to.dedup();
+        }
+        to
     }
 
     fn cancel(&self, g: &mut Group) {
@@ -468,7 +492,8 @@ impl Groups {
         };
         let mut out: Vec<(Uuid, ServerMsg)> =
             g.members.iter().map(|m| (*m, start.clone())).collect();
-        out.extend(self.updates(g, &[]));
+        // Invited devices that didn't join hear that it is too late, too.
+        out.extend(self.updates(g, &self.everyone()));
         let link_bps = server_link_bps(self.inner.server_link_mbps, ctx.client_ip);
         let members: Vec<(Uuid, Option<Arc<Session>>)> = g
             .members
@@ -542,7 +567,7 @@ impl Groups {
                 _ => false,
             };
             if expired {
-                let recipients: Vec<Uuid> = g.current_members().collect();
+                let recipients = self.cancel_recipients(g);
                 self.cancel(g);
                 out.extend(self.updates(g, &recipients));
             }

@@ -693,6 +693,37 @@ async fn host_picks_the_group_length() {
 }
 
 #[tokio::test]
+async fn invited_devices_hear_that_a_group_is_gone() {
+    let server = Server::start(true, true).await;
+    let mut host = server.client("Host").await;
+    let mut guest = server.client("Guest").await;
+    let mut idle = server.client("Idle").await;
+
+    // Cancelled before anyone joined.
+    host.send(&ClientMsg::GroupCreate { direction_ms: None })
+        .await;
+    let (first, _, _) = host.update(GroupState::Forming).await;
+    host.send(&ClientMsg::GroupLeave).await;
+    for cl in [&mut guest, &mut idle] {
+        assert_eq!(cl.update(GroupState::Cancelled).await.0, first);
+    }
+
+    // Started without one of the invited devices.
+    host.send(&ClientMsg::GroupCreate { direction_ms: None })
+        .await;
+    let (second, _, _) = host.update(GroupState::Forming).await;
+    guest.send(&ClientMsg::GroupJoin { group: second }).await;
+    host.wait_for(Duration::from_secs(2), |m| match m {
+        ServerMsg::GroupUpdate { members, .. } if members.len() == 2 => Some(()),
+        _ => None,
+    })
+    .await;
+    host.send(&ClientMsg::GroupStart { direction_ms: None })
+        .await;
+    assert_eq!(idle.update(GroupState::Starting).await.0, second);
+}
+
+#[tokio::test]
 async fn group_test_measures_concurrent_transfers() {
     let server = Server::start(true, true).await;
     let mut a = server.client("Alpha").await;
