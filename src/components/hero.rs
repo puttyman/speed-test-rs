@@ -1,74 +1,75 @@
-//! The hero (SPEC §7.4): a large count-up number over the packet-flow canvas,
-//! the phase timeline, and the page's controls (passed as children).
+//! The top of the test page (SPEC §7.4): what is being measured with its live
+//! number, or a sentence when a number would say less ("Great for streaming,
+//! gaming and calls"), and the page's controls (passed as children).
 
 use leptos::prelude::*;
 
 use super::MetricKind;
-use super::motion::{CountUp, FlowMode, OtherFlow, PacketFlow};
-use super::phase_timeline::{PhaseTimeline, TimelineStep};
+use super::motion::CountUp;
 use crate::ui_state::use_ui_state;
 
 #[component]
-pub fn Hero(
-    /// Eyebrow above the number, e.g. "Download".
+pub fn HeroTop(
+    #[prop(into)] title: Signal<String>,
+    /// The title is the message: large, without a number.
     #[prop(into)]
-    title: Signal<String>,
+    headline: Signal<bool>,
     #[prop(into)] value: Signal<Option<f64>>,
     #[prop(into)] kind: Signal<MetricKind>,
+    /// Seconds until a group test starts, instead of the value.
+    #[prop(into)]
+    countdown: Signal<Option<u32>>,
     /// One line under the number (current step, or the run summary).
     #[prop(into)]
     caption: Signal<String>,
     /// Remaining fraction (`1.0..=0.0`) of a timed step: a countdown ring
     /// before the caption.
-    #[prop(optional, into)]
-    ring: Signal<Option<f64>>,
-    #[prop(into)] timeline: Signal<Vec<TimelineStep>>,
-    #[prop(into)] flow_mode: Signal<FlowMode>,
-    #[prop(into)] flow_bps: Signal<Option<f64>>,
-    #[prop(into)] pulses: Signal<u32>,
-    /// Muted number while idle.
     #[prop(into)]
-    idle: Signal<bool>,
-    /// Other devices' traffic for the packet-flow canvas.
-    #[prop(optional, into)]
-    others: Signal<Vec<OtherFlow>>,
-    /// `view-transition-name` of the number (SPEC §7.3).
-    #[prop(optional, into)]
-    vt_name: Signal<String>,
+    ring: Signal<Option<f64>>,
+    /// Lines under the caption (other devices, saved state).
+    #[prop(into)]
+    notes: ViewFn,
     children: Children,
 ) -> impl IntoView {
     let ui = use_ui_state();
     let kind = Memo::new(move |_| kind.get());
+    let countdown = Memo::new(move |_| countdown.get());
+    let headline = Memo::new(move |_| headline.get());
     view! {
-        <section class="hero" aria-labelledby="hero-title">
-            <PacketFlow mode=flow_mode bps=flow_bps pulses=pulses others=others/>
-            <div class="hero-inner">
+        <div class="hero-top" class:is-headline=move || headline.get()>
+            <div class="hero-text">
                 <h1 id="hero-title" class="hero-title">{move || title.get()}</h1>
-                <p
-                    class="hero-value"
-                    class:is-idle=move || idle.get()
-                    // Running, but no value yet (e.g. packet loss in progress).
-                    class:is-pending=move || !idle.get() && value.with(Option::is_none)
-                    style=move || {
-                        let n = vt_name.get();
-                        (!n.is_empty()).then(|| format!("view-transition-name:{n}"))
+                {move || {
+                    if headline.get() {
+                        return ().into_any();
                     }
-                >
+                    if let Some(d) = countdown.get() {
+                        return view! {
+                            <p class="hero-value" role="timer" aria-live="assertive">
+                                // Rebuilt for every digit, so each one animates in.
+                                <span class="value countdown-digit" data-digit=d.to_string()>
+                                    {d.to_string()}
+                                </span>
+                            </p>
+                        }
+                            .into_any();
+                    }
                     // One count-up per kind, so a unit change never tweens
                     // across units.
-                    {move || {
-                        let k = kind.get();
-                        // Idle shows a calm muted 0, and a running phase without a value
-                        // yet shows "···"; never a placeholder dash, which renders as a
-                        // solid bar at hero size.
-                        let format = move |v: Option<f64>| match v {
-                            None if idle.get() => ("0".to_string(), k.format(Some(0.0), ui.units.get()).1),
-                            None => ("···".to_string(), ""),
-                            v => k.format(v, ui.units.get()),
-                        };
-                        view! { <CountUp value=value format=format/> }
-                    }}
-                </p>
+                    let k = kind.get();
+                    // A running phase without a value yet shows "···"; never a
+                    // placeholder dash, which renders as a solid bar at hero size.
+                    let format = move |v: Option<f64>| match v {
+                        None => ("···".to_string(), ""),
+                        v => k.format(v, ui.units.get()),
+                    };
+                    view! {
+                        <p class="hero-value" class:is-pending=move || value.with(Option::is_none)>
+                            <CountUp value=value format=format/>
+                        </p>
+                    }
+                        .into_any()
+                }}
                 <p class="hero-caption">
                     {move || {
                         ring.get()
@@ -92,9 +93,9 @@ pub fn Hero(
                     }}
                     <span class="hero-caption-text">{move || caption.get()}</span>
                 </p>
-                <PhaseTimeline steps=timeline/>
-                {children()}
+                {notes.run()}
             </div>
-        </section>
+            <div class="hero-actions">{children()}</div>
+        </div>
     }
 }

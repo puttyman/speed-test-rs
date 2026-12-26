@@ -1,12 +1,16 @@
-//! Phase stepper (SPEC §7.3): Latency → Download → Upload → Packet loss. The
-//! active step fills like a progress bar, finished steps get a check and
-//! steps the run doesn't include (or skipped) are dimmed.
+//! Phase strip (SPEC §7.3): Latency → Download → Upload → Packet loss. Each
+//! phase is one cell that fills like a progress bar while it runs and then
+//! keeps its result, so progress and results share one row.
 
 use leptos::prelude::*;
 
+use super::MetricKind;
+use super::charts::Series;
 use super::icons;
+use super::info_tip::InfoTip;
 use crate::model::profile::{PhaseStatus, Step};
 use crate::model::protocol::Phase;
+use crate::ui_state::use_ui_state;
 
 /// The four steps shown, in order.
 pub const PHASES: [(Phase, &str); 4] = [
@@ -109,45 +113,100 @@ pub fn timeline(
         .collect()
 }
 
+/// Text in place of a value that isn't there (yet).
+pub fn missing_text(state: StepState, running: bool, finished: bool) -> &'static str {
+    match state {
+        StepState::Active => "Measuring",
+        StepState::Pending if running => "Up next",
+        StepState::Pending => "Not tested yet",
+        StepState::Skipped if !running && !finished => "Not in this profile",
+        StepState::Skipped | StepState::Done => "Unavailable",
+    }
+}
+
+/// One phase of the strip: its progress, then its result.
 #[component]
-pub fn PhaseTimeline(#[prop(into)] steps: Signal<Vec<TimelineStep>>) -> impl IntoView {
+pub fn PhaseCell(
+    #[prop(into)] steps: Signal<Vec<TimelineStep>>,
+    phase: Phase,
+    /// One plain sentence explaining the metric.
+    info: &'static str,
+    kind: MetricKind,
+    #[prop(into)] value: Signal<Option<f64>>,
+    /// A second line under the value.
+    #[prop(into)]
+    detail: Signal<Option<String>>,
+    #[prop(into)] running: Signal<bool>,
+    #[prop(into)] finished: Signal<bool>,
+    /// `view-transition-name` of the value (SPEC §7.3).
+    #[prop(optional, into)]
+    vt_name: Signal<String>,
+) -> impl IntoView {
+    let ui = use_ui_state();
+    let label = PHASES
+        .iter()
+        .find(|(p, _)| *p == phase)
+        .map_or("", |(_, n)| n);
+    let (series, icon) = match phase {
+        Phase::Download => (Series::Download.class(), icons::arrow_down().into_any()),
+        Phase::Upload => (Series::Upload.class(), icons::arrow_up().into_any()),
+        Phase::Latency => (Series::Latency.class(), icons::clock().into_any()),
+        _ => ("series-none", icons::packets().into_any()),
+    };
+    let step = Memo::new(move |_| steps.with(|s| s.iter().find(|s| s.phase == phase).copied()));
+    let state = Memo::new(move |_| step.get().map_or(StepState::Pending, |s| s.state));
+    // The hero shows a running phase's number, so it only lands here when done.
+    let shown = Memo::new(move |_| {
+        (state.get() != StepState::Active)
+            .then(|| value.get())
+            .flatten()
+            .map(|v| kind.format(Some(v), ui.units.get()))
+    });
     view! {
-        <ol class="timeline" aria-label="Test phases">
-            {move || {
-                steps
-                    .get()
-                    .into_iter()
-                    .map(|s| {
-                        let status = match s.state {
-                            StepState::Pending => "not started",
-                            StepState::Active => "in progress",
-                            StepState::Done => "done",
-                            StepState::Skipped => "skipped",
-                        };
-                        view! {
-                            <li
-                                class=format!("timeline-step {}", s.state.class())
-                                aria-current=(s.state == StepState::Active).then_some("step")
-                            >
-                                <div class="timeline-track" aria-hidden="true">
-                                    <span
-                                        class="timeline-fill"
-                                        style=format!("transform:scaleX({:.3})", s.fill)
-                                    ></span>
-                                </div>
-                                <span class="timeline-label">
-                                    <span class="timeline-check" aria-hidden="true">
-                                        {icons::check()}
-                                    </span>
-                                    {s.label}
-                                    <span class="visually-hidden">{format!(", {status}")}</span>
-                                </span>
-                            </li>
-                        }
-                    })
-                    .collect_view()
+        <li
+            class=move || format!("phase-cell {series} {}", state.get().class())
+            aria-current=move || (state.get() == StepState::Active).then_some("step")
+            data-phase=label
+        >
+            <span
+                class="phase-fill"
+                aria-hidden="true"
+                style=move || format!("transform:scaleX({:.3})", step.get().map_or(0.0, |s| s.fill))
+            ></span>
+            <div class="phase-head">
+                <span class="phase-icon" aria-hidden="true">{icon}</span>
+                <span class="phase-label">{label}</span>
+                <InfoTip topic=label text=info/>
+            </div>
+            {move || match shown.get() {
+                Some((v, u)) => {
+                    view! {
+                        <p
+                            class="phase-value"
+                            style=move || {
+                                let n = vt_name.get();
+                                (!n.is_empty()).then(|| format!("view-transition-name:{n}"))
+                            }
+                        >
+                            <span class="value">{v}</span>
+                            <span class="unit">{u}</span>
+                        </p>
+                    }
+                        .into_any()
+                }
+                None => {
+                    view! {
+                        <p class="phase-missing">
+                            {move || missing_text(state.get(), running.get(), finished.get())}
+                        </p>
+                    }
+                        .into_any()
+                }
             }}
-        </ol>
+            <p class="phase-detail">
+                {move || detail.get().filter(|_| shown.with(Option::is_some)).unwrap_or_default()}
+            </p>
+        </li>
     }
 }
 
@@ -217,5 +276,15 @@ mod tests {
         let t = timeline(&steps, &statuses, None, 0.0);
         use StepState::*;
         assert_eq!(states(&t), vec![Done, Done, Done, Skipped]);
+    }
+
+    #[test]
+    fn missing_values_say_why() {
+        use StepState::*;
+        assert_eq!(missing_text(Active, true, false), "Measuring");
+        assert_eq!(missing_text(Pending, true, false), "Up next");
+        assert_eq!(missing_text(Pending, false, false), "Not tested yet");
+        assert_eq!(missing_text(Skipped, false, false), "Not in this profile");
+        assert_eq!(missing_text(Skipped, false, true), "Unavailable");
     }
 }

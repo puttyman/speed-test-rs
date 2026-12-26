@@ -94,6 +94,21 @@ pub fn users() -> impl IntoView {
     )
 }
 
+pub fn server() -> impl IntoView {
+    icon(
+        "M5 4h14a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1ZM5 13h14a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1ZM8 7.5h.01M8 16.5h.01",
+    )
+}
+
+pub fn clock() -> impl IntoView {
+    icon("M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0")
+}
+
+/// Rows of packets with gaps, for packet loss.
+pub fn packets() -> impl IntoView {
+    icon("M4 7h4M12 7h8M4 12h9M17 12h3M4 17h2M10 17h10")
+}
+
 pub fn trash() -> impl IntoView {
     icon("M4 7h16M10 11v6M14 11v6M5.5 7l1 13h11l1-13M9 7V4h6v3")
 }

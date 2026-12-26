@@ -1,32 +1,13 @@
-// Devices panel, invite toast, "Wait / Test anyway" prompt, group bar,
-// live lanes and the 3-2-1 countdown (SPEC §7.11).
+// Devices row, invite toast, group controls and the 3-2-1 countdown
+// (SPEC §7.11).
 
 .devices {
-	display: grid;
-	gap: var(--space-4);
-	padding: var(--space-4) var(--space-6) var(--space-6);
-	border-radius: var(--radius-lg);
-	background: var(--color-surface);
-
-	@media (max-width: 760px) {
-		padding: var(--space-4);
-		border-radius: var(--radius-md);
-	}
-
-	&.is-collapsed {
-		padding-block: var(--space-3);
-		background: transparent;
-		box-shadow: inset 0 0 0 1px var(--color-border);
-	}
-}
-
-.devices-head {
 	display: flex;
 	flex-wrap: wrap;
 	align-items: center;
-	justify-content: space-between;
-	gap: var(--space-2) var(--space-4);
-	min-height: 36px;
+	gap: var(--space-2) var(--space-6);
+	min-height: 44px;
+	padding: 0 var(--space-2);
 }
 
 .devices-title {
@@ -35,12 +16,8 @@
 	gap: var(--space-2);
 	color: var(--color-text);
 	font-size: var(--text-sm);
-	font-weight: 500;
+	font-weight: 600;
 	letter-spacing: var(--tracking-body);
-
-	.is-collapsed & {
-		color: var(--color-text-muted);
-	}
 }
 
 .presence-dot {
@@ -53,64 +30,33 @@
 
 	&.is-on {
 		background: var(--status-good-fg);
-		box-shadow: 0 0 0 3px color-mix(in srgb, var(--status-good-fg) 18%, transparent);
 	}
 }
 
 .device-list {
-	display: grid;
-	grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-	gap: var(--space-3);
+	display: flex;
+	flex: 1 1 0;
+	flex-wrap: wrap;
+	gap: var(--space-1) var(--space-6);
+	min-width: min(100%, 280px);
 	margin: 0;
 	padding: 0;
 	list-style: none;
-
-	@media (max-width: 560px) {
-		grid-template-columns: minmax(0, 1fr);
-	}
 }
 
 .device-card {
-	position: relative;
-	display: grid;
-	grid-template-columns: auto minmax(0, 1fr);
-	grid-template-areas:
-		"icon main"
-		"state state";
+	display: inline-flex;
 	align-items: center;
-	gap: var(--space-2) var(--space-3);
+	gap: var(--space-2);
 	min-width: 0;
-	padding: var(--space-3) var(--space-4);
-	border-radius: var(--radius-md);
-	background: var(--color-bg);
-	box-shadow: inset 0 0 0 1px var(--color-border);
+	max-width: 100%;
+	min-height: 32px;
+	font-size: var(--text-sm);
 	animation: device-in var(--dur-slow) var(--ease-soft) both;
-	transition: box-shadow var(--dur-slow) var(--ease-soft);
-
-	&::before {
-		// The device's color, as a slim accent at the left edge.
-		content: "";
-		position: absolute;
-		left: 0;
-		top: 14px;
-		bottom: 14px;
-		width: 3px;
-		border-radius: 0 3px 3px 0;
-		background: var(--series);
-	}
-
-	&.is-testing {
-		box-shadow: inset 0 0 0 1.5px var(--series);
-	}
 
 	&.is-leaving {
 		animation: device-out var(--dur-slow) var(--ease-soft) both;
 		pointer-events: none;
-	}
-
-	@media (max-width: 560px) {
-		grid-template-columns: auto minmax(0, 1fr) auto;
-		grid-template-areas: "icon main state";
 	}
 }
 
@@ -129,36 +75,24 @@
 }
 
 .device-icon {
-	grid-area: icon;
 	display: grid;
+	flex: none;
 	place-items: center;
-	width: 36px;
-	height: 36px;
-	border-radius: 50%;
-	background: var(--color-surface);
-	color: var(--color-text);
-}
+	color: var(--color-text-muted);
 
-.device-main {
-	grid-area: main;
-	min-width: 0;
+	.device-card & .icon {
+		width: 18px;
+		height: 18px;
+	}
 }
 
 .device-name {
-	display: flex;
-	align-items: center;
-	gap: var(--space-2);
-	min-width: 0;
-	color: var(--color-text);
-	font-size: var(--text-sm);
-	font-weight: 600;
-}
-
-.device-name-text {
 	min-width: 0;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
+	color: var(--color-text);
+	font-weight: 500;
 }
 
 .you-tag {
@@ -174,42 +108,19 @@
 }
 
 .device-label {
+	min-width: 0;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
 	color: var(--color-text-muted);
-	font-size: var(--text-xs);
-}
-
-.device-state {
-	grid-area: state;
-	display: flex;
-	flex-wrap: wrap;
-	align-items: center;
-	gap: var(--space-1) var(--space-3);
-	min-width: 0;
-	font-size: var(--text-xs);
-
-	@media (max-width: 560px) {
-		flex-direction: column;
-		align-items: flex-end;
-		gap: 2px;
-	}
-}
-
-.device-idle {
-	color: var(--color-text-muted);
 }
 
 .device-phase {
-	display: inline-flex;
-	align-items: center;
-	gap: 6px;
 	color: var(--color-text-body);
-	font-weight: 500;
 }
 
 .live-dot {
+	flex: none;
 	width: 6px;
 	height: 6px;
 	border-radius: 50%;
@@ -227,88 +138,22 @@
 	color: var(--color-text);
 	font-weight: 700;
 	font-variant-numeric: tabular-nums;
-}
-
-.device-spark {
-	flex: 1 1 80px;
-	min-width: 60px;
-	height: 20px;
-	opacity: 0;
-	transition: opacity var(--dur-slow) var(--ease-soft);
-
-	&.is-visible {
-		opacity: 1;
-	}
-
-	.sparkline {
-		display: block;
-		width: 100%;
-		height: 20px;
-		overflow: visible;
-	}
-
-	@media (max-width: 560px) {
-		display: none;
-	}
+	white-space: nowrap;
 }
 
 .hidden-note {
-	color: var(--color-text-muted);
-	font-size: var(--text-xs);
-}
-
-// Group bar (forming) -------------------------------------------------------------
-
-.group-bar {
-	display: flex;
-	flex-wrap: wrap;
+	display: inline-flex;
 	align-items: center;
-	justify-content: space-between;
-	gap: var(--space-3) var(--space-4);
-	padding: var(--space-4);
-	border-radius: var(--radius-md);
-	background: var(--color-bg);
-	box-shadow: inset 0 0 0 1.5px var(--color-brand);
-}
-
-.group-bar-title {
-	color: var(--color-text);
-	font-weight: 600;
+	color: var(--color-text-muted);
 	font-size: var(--text-sm);
 }
 
-.member-chips {
-	display: flex;
-	flex-wrap: wrap;
-	gap: var(--space-2);
-	margin: var(--space-2) 0 0;
-	padding: 0;
-	list-style: none;
-}
+.devices-invite {
+	margin-left: auto;
 
-.member-chip {
-	display: inline-flex;
-	align-items: center;
-	gap: 6px;
-	padding: 2px var(--space-3) 2px var(--space-2);
-	border-radius: var(--radius-pill);
-	background: var(--color-surface);
-	color: var(--color-text-body);
-	font-size: var(--text-xs);
-	font-weight: 500;
-}
-
-.key-dot {
-	flex: none;
-	width: 8px;
-	height: 8px;
-	border-radius: 50%;
-	background: var(--series);
-}
-
-.group-bar-actions {
-	display: flex;
-	gap: var(--space-2);
+	@media (max-width: 560px) {
+		width: 100%;
+	}
 }
 
 // Ghost and danger pill variants ---------------------------------------------------
@@ -378,60 +223,6 @@
 	padding-right: var(--space-2);
 }
 
-// "Wait / Test anyway" ---------------------------------------------------------------
-
-.busy-prompt {
-	display: grid;
-	justify-items: center;
-	gap: var(--space-3);
-	max-width: 440px;
-	padding: var(--space-4);
-	border-radius: var(--radius-md);
-	background: var(--color-bg);
-	box-shadow: var(--shadow-1);
-	color: var(--color-text-body);
-	font-size: var(--text-sm);
-	text-align: center;
-	animation: reveal-in var(--dur-slow) var(--ease-soft) both;
-
-	strong {
-		color: var(--color-text);
-	}
-
-	&.is-waiting {
-		display: flex;
-		align-items: center;
-		gap: var(--space-3);
-		padding: var(--space-2) var(--space-4);
-		border-radius: var(--radius-pill);
-		box-shadow: none;
-		background: var(--color-bg);
-	}
-}
-
-.busy-actions {
-	display: flex;
-	flex-wrap: wrap;
-	justify-content: center;
-	gap: var(--space-2);
-}
-
-.spinner {
-	flex: none;
-	width: 14px;
-	height: 14px;
-	border: 2px solid var(--color-border);
-	border-top-color: var(--color-text);
-	border-radius: 50%;
-	animation: spin 0.9s linear infinite;
-}
-
-@keyframes spin {
-	to {
-		transform: rotate(360deg);
-	}
-}
-
 // Switch -----------------------------------------------------------------------------
 
 .switch {
@@ -493,114 +284,10 @@
 	margin-top: var(--space-4);
 }
 
-// Live lanes ----------------------------------------------------------------------------
-
-.lanes {
-	display: grid;
-	gap: var(--space-4);
-	margin: 0;
-	padding: 0;
-	list-style: none;
-}
-
-.lane {
-	display: grid;
-	gap: var(--space-2);
-	animation: device-in var(--dur-slow) var(--ease-soft) both;
-
-	&.is-gone {
-		opacity: 0.5;
-	}
-}
-
-.lane-head {
-	display: flex;
-	align-items: baseline;
-	gap: var(--space-2);
-	min-width: 0;
-	font-size: var(--text-sm);
-
-	.key-dot {
-		align-self: center;
-	}
-}
-
-.lane-name {
-	display: inline-flex;
-	align-items: center;
-	gap: var(--space-2);
-	min-width: 0;
-	color: var(--color-text);
-	font-weight: 600;
-	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
-}
-
-.lane-phase {
-	color: var(--color-text-muted);
-	font-size: var(--text-xs);
-}
-
-.lane-speed {
-	margin-left: auto;
-	color: var(--color-text-muted);
-	font-size: var(--text-xs);
-	font-variant-numeric: tabular-nums;
-	white-space: nowrap;
-
-	strong {
-		color: var(--color-text);
-		font-size: var(--text-md);
-	}
-}
-
-.lane-track {
-	height: 10px;
-	overflow: hidden;
-	border-radius: var(--radius-pill);
-	background: color-mix(in srgb, var(--series) 14%, var(--color-bg));
-}
-
-.lane-bar {
-	display: block;
-	height: 100%;
-	border-radius: inherit;
-	background: var(--series);
-	transform-origin: left center;
-	transition: transform 300ms var(--ease-out);
-}
-
 // Countdown ----------------------------------------------------------------------------
 
-.countdown {
-	position: absolute;
-	inset: 0;
-	z-index: 3;
-	display: grid;
-	place-content: center;
-	justify-items: center;
-	gap: var(--space-2);
-	background: color-mix(in srgb, var(--color-surface) 94%, transparent);
-	backdrop-filter: blur(6px);
-	-webkit-backdrop-filter: blur(6px);
-	animation: fade-in var(--dur-base) ease both;
-}
-
-.countdown-label {
-	color: var(--color-text-muted);
-	font-family: var(--font-display);
-	font-size: var(--text-lg);
-}
-
 .countdown-digit {
-	color: var(--color-text);
-	font-family: var(--font-numeric);
-	font-weight: 700;
-	font-size: clamp(6rem, 4rem + 12vw, 12rem);
-	line-height: 1;
-	letter-spacing: -0.05em;
-	font-variant-numeric: tabular-nums;
+	display: inline-block;
 	animation: count-pop 1s var(--ease-soft) both;
 }
 
@@ -626,10 +313,6 @@
 	from {
 		opacity: 0;
 	}
-}
-
-.test-page.is-group .hero {
-	box-shadow: inset 0 0 0 1px var(--color-border-strong);
 }
 
 @keyframes invite-in {
@@ -667,10 +350,6 @@
 	color: var(--color-text-muted);
 	font-size: var(--text-xs);
 	white-space: nowrap;
-}
-
-p.group-length-note {
-	margin-top: var(--space-1);
 }
 
 .toast-title,

@@ -18,9 +18,15 @@ async function useQuickProfile(page: Page, transport = "websocket") {
 test("home page renders the speed test shell", async ({ page }) => {
   await page.goto(`${BASE}/`);
   await expect(page).toHaveTitle("Speed Test");
-  await expect(page.locator("h1")).toHaveText("Your network speed");
-  await expect(page.locator(".metric-tile")).toHaveCount(5);
-  await expect(page.locator(".timeline-step")).toHaveCount(4);
+  await expect(page.locator("h1")).toHaveText("Ready to test");
+  await expect(page.locator(".phase-cell .phase-label")).toHaveText([
+    "Latency",
+    "Download",
+    "Upload",
+    "Packet loss",
+  ]);
+  await expect(page.locator(".stage-server")).toBeVisible();
+  await expect(page.locator(".lane")).toHaveCount(1);
   await expect(page.locator(".site-nav a")).toHaveText(["Test", "History"]);
 });
 
@@ -39,9 +45,23 @@ for (const transport of ["websocket", "http"]) {
     const label = (await page.locator(".label-text").textContent())!.trim();
     await runToCompletion(page);
 
-    // Download, upload, latency and jitter tiles are numeric.
-    const values = await page.locator(".metric-tile .value").allTextContents();
-    for (const v of values.slice(0, 4)) expect(v).toMatch(/^\d/);
+    // Latency, download and upload keep their results in the strip.
+    for (const phase of ["Latency", "Download", "Upload"]) {
+      const cell = page.locator(`.phase-cell[data-phase="${phase}"]`);
+      await expect(cell).toHaveClass(/is-done/);
+      await expect(cell.locator(".value")).toHaveText(/^\d/);
+    }
+    // The stream made room for the throughput chart, and the scores say why.
+    await expect(page.locator(".stage-chart .chart-svg .series-download")).not.toHaveCount(0);
+    await expect(page.locator(".stage")).toHaveCount(0);
+    await expect(page.locator(".quality-list li")).toHaveCount(3);
+    await expect(page.locator(".quality-hint").first()).toHaveText(/4K stream/);
+    // Every measurement is one click away.
+    await expect(page.locator(".detail-card").first()).toBeHidden();
+    await page.locator(".fold > summary").click();
+    await expect(page.locator(".detail-card")).toHaveCount(4);
+    await expect(page.locator(".detail-card .chart-svg").first()).toBeVisible();
+    await expect(page.locator(".server-card")).toBeVisible();
 
     const info = await (await request.get(`${BASE}/api/info`)).json();
     if (info.history) {
@@ -75,7 +95,6 @@ test("units and theme persist across reloads", async ({ page }) => {
   await page.reload();
   await hydrated(page);
   await expect(page.locator('.header-units [aria-checked="true"]')).toHaveText("MB/s");
-  await expect(page.locator(".metric-tile .unit").first()).toHaveText("MB/s");
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
 });
 
@@ -105,13 +124,19 @@ test("360 px wide layout has no horizontal scroll", async ({ browser }) => {
   await ctx.close();
 });
 
-test("reduced motion replaces the particles with a static gradient", async ({ browser }) => {
+test("reduced motion draws the stream without movement", async ({ browser }) => {
   const ctx = await browser.newContext({ reducedMotion: "reduce" });
   const page = await ctx.newPage();
   await page.goto(`${BASE}/`);
   await hydrated(page);
-  await expect(page.locator(".packet-flow")).toHaveClass(/is-static/);
-  await expect(page.locator(".flow-canvas")).toBeHidden();
+  await expect(page.locator(".stream")).toHaveClass(/is-static/);
+  // Idle, nothing on the canvas moves: two frames half a second apart are the same.
+  const frame = () =>
+    page.locator(".stream-canvas").evaluate((c) => (c as HTMLCanvasElement).toDataURL());
+  await page.waitForTimeout(600);
+  const before = await frame();
+  await page.waitForTimeout(600);
+  expect(await frame()).toBe(before);
   await ctx.close();
 });
 

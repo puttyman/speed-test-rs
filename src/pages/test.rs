@@ -1,7 +1,8 @@
-//! The test page (`/`, SPEC §7.4): hero with the packet-flow canvas and phase
-//! timeline, label field and Start button, live throughput chart, metric
-//! tiles, network quality and server cards, and the detail charts once the
-//! run finishes. Finished runs are saved automatically (§7.7).
+//! The test page (`/`, SPEC §7.4): the hero says what is happening and holds
+//! the controls, the stage draws the live streams between the server and the
+//! devices, and the phase strip collects the results. A finished run adds the
+//! throughput chart, network quality and, folded away, every measurement.
+//! Finished runs are saved automatically (§7.7).
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -9,28 +10,34 @@ use leptos_router::hooks::use_query_map;
 use uuid::Uuid;
 
 use crate::components::MetricKind;
-use crate::components::charts::{LiveArea, LivePoint, PayloadTick, Series};
+use crate::components::charts::{LiveArea, LivePoint, PayloadTick};
 use crate::components::devices_panel::DevicesPanel;
-use crate::components::group_view::{
-    Countdown, GroupLanes, GroupResultView, plan_progress, use_group_total,
-};
-use crate::components::hero::Hero;
+use crate::components::group_view::{GroupResultView, plan_progress, use_group_total};
+use crate::components::hero::HeroTop;
 use crate::components::icons;
 use crate::components::label_picker::{LabelPicker, clean_label};
 use crate::components::length_slider::{format_length, time_left};
-use crate::components::metric_tile::MetricTile;
-use crate::components::motion::{FlowMode, OtherFlow};
-use crate::components::phase_timeline::{PHASES, timeline};
-use crate::components::presence::{GroupStage, PresenceCtx, use_presence};
+use crate::components::lobby::{
+    GroupActions, InviteActions, LobbyActions, LobbyLength, invite_caption, lobby_length,
+    lobby_text,
+};
+use crate::components::motion::FlowMode;
+use crate::components::phase_timeline::{PHASES, PhaseCell, timeline};
+use crate::components::presence::{
+    GroupStage, PresenceCtx, countdown_digit, peer_rate, use_presence,
+};
 use crate::components::quality_card::QualityCard;
 use crate::components::result_view::{
-    INFO_DOWNLOAD, INFO_JITTER, INFO_LATENCY, INFO_LOSS, INFO_UPLOAD, ResultDetails, SharedBadge,
+    INFO_DOWNLOAD, INFO_LATENCY_JITTER, INFO_LOSS, INFO_UPLOAD, ResultDetails, SharedBadge,
     shared_text,
 };
 use crate::components::server_card::ServerCard;
+use crate::components::stage::{self, Stage};
+use crate::components::verdict;
 use crate::model::device::default_label;
+use crate::model::history::LabelSummary;
 use crate::model::profile::{PhaseStatus, Profile, Step};
-use crate::model::protocol::{PeerState, Phase};
+use crate::model::protocol::{GroupState, Phase};
 use crate::model::result::{Concurrency, PacketLossCounts, RunResult};
 use crate::model::scores::Scores;
 use crate::model::units::{format_ms, format_rate};
@@ -51,6 +58,9 @@ fn packet_loss_probe() -> Option<std::rc::Rc<dyn crate::engine::PacketLossProbe>
 // ---------------------------------------------------------------------------------------------
 // Pure helpers
 // ---------------------------------------------------------------------------------------------
+
+/// Message of a run the user stopped.
+const STOPPED: &str = "Stopped";
 
 /// Request size from which a step only runs on fast links.
 const FAST_LINK_BYTES: u64 = 1_000_000_000;
@@ -201,8 +211,10 @@ struct TestController {
     shared: RwSignal<Option<String>>,
     /// Most other devices seen testing during this run (client view).
     peers_seen: RwSignal<u32>,
-    /// The "Wait / Test anyway" prompt is open.
-    prompt: RwSignal<bool>,
+    /// This device's earlier runs, per label.
+    labels: RwSignal<Vec<LabelSummary>>,
+    /// Earlier runs with the label of the current run, from before it started.
+    earlier: RwSignal<Option<LabelSummary>>,
     /// Waiting for the other devices to finish before starting.
     waiting: RwSignal<bool>,
     ui: crate::ui_state::UiState,
@@ -218,7 +230,8 @@ impl TestController {
             presence,
             shared: RwSignal::new(None),
             peers_seen: RwSignal::new(0),
-            prompt: RwSignal::new(false),
+            labels: RwSignal::new(Vec::new()),
+            earlier: RwSignal::new(None),
             waiting: RwSignal::new(false),
             status: RwSignal::new(RunStatus::Idle),
             message: RwSignal::new(String::new()),
@@ -310,10 +323,52 @@ impl TestController {
         !self.presence.others_testing().is_empty() || self.presence.hidden_active.get() > 0
     }
 
-    /// Start pressed: asks first when other devices are testing (SPEC §5.11).
+    /// How many other devices are testing (tracked).
+    fn busy_count(&self) -> usize {
+        self.presence.others_testing().len() + self.presence.hidden_active.get() as usize
+    }
+
+    /// "Pixel 8 and a hidden device" (tracked).
+    fn busy_names(&self) -> String {
+        let mut names: Vec<String> = self
+            .presence
+            .others_testing()
+            .into_iter()
+            .map(|p| p.device_name)
+            .collect();
+        match self.presence.hidden_active.get() {
+            0 => {}
+            1 => names.push("a hidden device".into()),
+            n => names.push(format!("{n} hidden devices")),
+        }
+        if names.is_empty() {
+            return "another device".into();
+        }
+        verdict::join_names(&names)
+    }
+
+    /// Fetches the medians of this device's earlier runs.
+    fn load_labels(self) {
+        let device = self.ui.device_id.get_untracked();
+        spawn_local(async move {
+            if let Ok(list) = api::labels(&device).await {
+                self.labels.try_set(list);
+            }
+        });
+    }
+
+    /// Earlier runs with the selected label (tracked).
+    fn earlier_now(&self) -> Option<LabelSummary> {
+        let label = self.label.get();
+        let label = label.trim();
+        self.labels
+            .with(|l| l.iter().find(|l| l.label == label).cloned())
+    }
+
+    /// Start pressed: waits for other devices that are testing (SPEC §5.11).
     fn request_start(self) {
         if self.status.get_untracked() != RunStatus::Running && untrack(|| self.others_busy()) {
-            self.prompt.set(true);
+            self.waiting.set(true);
             return;
         }
         self.toggle();
@@ -330,7 +385,6 @@ impl TestController {
                     }
                 });
             } else {
-                self.prompt.set(false);
                 self.waiting.set(false);
                 self.start();
             }
@@ -384,6 +438,7 @@ impl TestController {
         }
         opts.label = label.clone();
 
+        self.earlier.set(untrack(|| self.earlier_now()));
         self.profile_name.set(profile_name);
         self.reset(opts.profile.steps.clone());
         self.status.set(RunStatus::Running);
@@ -526,7 +581,7 @@ impl TestController {
                 this.live_bps.set(None);
                 this.current.set(None);
                 this.phase.set(Phase::Idle);
-                this.message.set("Stopped".into());
+                this.message.set(STOPPED.into());
                 this.status.set(RunStatus::Failed);
                 this.announce.set("Test stopped".into());
             }
@@ -621,6 +676,9 @@ impl TestController {
                 _ => client_view,
             };
             shared.set(shared_text(&concurrency));
+            if history {
+                self.load_labels();
+            }
         });
     }
 }
@@ -628,6 +686,32 @@ impl TestController {
 // ---------------------------------------------------------------------------------------------
 // Page
 // ---------------------------------------------------------------------------------------------
+
+/// What the hero is about right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    Idle,
+    /// Idle, and other devices are testing.
+    Busy,
+    /// Starts by itself once the other devices are done.
+    Waiting,
+    Running,
+    Done,
+    Failed,
+    /// Another device wants to test together.
+    Invited,
+    /// In a group that hasn't started.
+    Lobby,
+    /// A group test, from the countdown to its result.
+    Group,
+}
+
+impl View {
+    /// Views of this device's own test (with its phase strip).
+    fn solo(self) -> bool {
+        !matches!(self, View::Invited | View::Lobby | View::Group)
+    }
+}
 
 #[component]
 pub fn TestPage() -> impl IntoView {
@@ -648,6 +732,12 @@ pub fn TestPage() -> impl IntoView {
                 test.info.set(Some(info));
             }
         });
+    });
+    // Earlier runs per label, to put a new result in context.
+    Effect::new(move |_| {
+        if ui.loaded.get() && test.info.get().is_some_and(|i| i.history) {
+            test.load_labels();
+        }
     });
 
     // Share run state and limits with the settings drawer.
@@ -698,7 +788,7 @@ pub fn TestPage() -> impl IntoView {
             }
         }
     });
-    // "Wait for them": start once nobody else is testing.
+    // "Start when free": start once nobody else is testing.
     Effect::new(move |_| {
         if test.waiting.get() && !test.others_busy() {
             test.waiting.set(false);
@@ -706,7 +796,7 @@ pub fn TestPage() -> impl IntoView {
         }
     });
 
-    // Steps shown by the idle timeline follow the selected profile.
+    // Steps shown by the idle strip follow the selected profile.
     Effect::new(move |_| {
         let p = ui.test_profile();
         if test.status.get_untracked() == RunStatus::Idle {
@@ -735,16 +825,43 @@ pub fn TestPage() -> impl IntoView {
         false
     });
 
-    let timeline_steps = Signal::derive(move || {
+    let view = Memo::new(move |_| {
         if group_mode.get() {
-            let steps = presence.group_plan.get();
-            let elapsed = presence.clock.get() - presence.group_starts_at.get();
-            let (mut st, cur, p) = plan_progress(&steps, elapsed);
-            if group_done.get() {
-                st = vec![Some(PhaseStatus::Done); steps.len()];
-            }
-            return timeline(&steps, &st, cur, p);
+            return View::Group;
         }
+        let status = status.get();
+        if status == RunStatus::Running {
+            return View::Running;
+        }
+        let forming = presence
+            .group
+            .with(|g| g.as_ref().is_some_and(|g| g.state == GroupState::Forming));
+        if forming {
+            View::Lobby
+        } else if test.waiting.get() {
+            View::Waiting
+        } else if status == RunStatus::Done {
+            // An invite doesn't push a fresh result away: it comes as a toast.
+            View::Done
+        } else if presence.invite.with(Option::is_some) {
+            View::Invited
+        } else if status == RunStatus::Failed {
+            View::Failed
+        } else if test.others_busy() {
+            View::Busy
+        } else {
+            View::Idle
+        }
+    });
+    let solo = Memo::new(move |_| view.get().solo());
+    Effect::new(move |_| {
+        presence.invite_on_page.set(view.get() == View::Invited);
+    });
+    on_cleanup(move || {
+        presence.invite_on_page.try_set(false);
+    });
+
+    let phase_steps = Signal::derive(move || {
         let current = test.current.get();
         let progress = test.steps.with(|steps| {
             current.and_then(|i| steps.get(i)).map_or(0.0, |s| {
@@ -797,176 +914,217 @@ pub fn TestPage() -> impl IntoView {
         }
     });
 
-    // Hero content by state (solo run or group test).
+    // Hero content by view.
     let group_total = use_group_total();
     let group_phase = presence.group_phase;
-    let hero_kind = Signal::derive(move || match (status.get(), test.phase.get()) {
-        _ if group_mode.get() => MetricKind::Rate,
-        (RunStatus::Running, Phase::Latency) => MetricKind::Ms,
-        (RunStatus::Running, Phase::PacketLoss) => MetricKind::Percent,
+    let headline = Signal::derive(move || match view.get() {
+        View::Running => false,
+        View::Group => stage.with(|s| {
+            matches!(
+                s,
+                GroupStage::Waiting | GroupStage::Done | GroupStage::Failed(_)
+            )
+        }),
+        _ => true,
+    });
+    let countdown = Signal::derive(move || match stage.get() {
+        GroupStage::Countdown { starts_at } => countdown_digit(starts_at - presence.clock.get()),
+        _ => None,
+    });
+    let hero_kind = Signal::derive(move || match (view.get(), test.phase.get()) {
+        (View::Running, Phase::Latency) => MetricKind::Ms,
+        (View::Running, Phase::PacketLoss) => MetricKind::Percent,
         _ => MetricKind::Rate,
     });
     let hero_value = Signal::derive(move || {
         if group_mode.get() {
-            return match stage.get() {
-                GroupStage::Done => presence
-                    .group_result
-                    .with(|r| r.as_ref().and_then(|r| r.aggregate_download_bps)),
-                _ => group_total.get(),
-            };
+            return group_total.get();
         }
-        match (status.get(), test.phase.get()) {
-            (RunStatus::Running, Phase::Latency) => test.latency.get(),
-            (RunStatus::Running, Phase::Download) => test.live_bps.get().or(test.download.get()),
-            (RunStatus::Running, Phase::Upload) => test.live_bps.get().or(test.upload.get()),
-            (RunStatus::Running, Phase::PacketLoss) => test.packet_loss.get(),
-            (RunStatus::Running, _) => None,
-            _ => test.download.get(),
+        match test.phase.get() {
+            Phase::Latency => test.latency.get(),
+            Phase::Download => test.live_bps.get().or(test.download.get()),
+            Phase::Upload => test.live_bps.get().or(test.upload.get()),
+            Phase::PacketLoss => test.packet_loss.get(),
+            _ => None,
         }
     });
-    let hero_title = Signal::derive(move || {
-        if group_mode.get() {
-            return match stage.get() {
-                GroupStage::Countdown { .. } => "Testing together".to_string(),
-                GroupStage::Done => "Total download".to_string(),
-                GroupStage::Waiting => "Collecting results".to_string(),
-                GroupStage::Failed(_) => "This device dropped out".to_string(),
-                _ => match group_phase.get() {
-                    Phase::Download => "Total download".to_string(),
-                    Phase::Upload => "Total upload".to_string(),
-                    Phase::Latency => "Latency, together".to_string(),
-                    Phase::Pause => "Switching to upload".to_string(),
-                    _ => "Testing together".to_string(),
-                },
-            };
-        }
-        match (status.get(), test.phase.get()) {
-            (RunStatus::Running, Phase::Idle | Phase::Pause) => "Connecting",
-            (RunStatus::Running, p) => phase_name(p),
-            (RunStatus::Done, _) => "Download",
-            (RunStatus::Failed, _) => "Test stopped",
-            (RunStatus::Idle, _) => "Your network speed",
-        }
-        .to_string()
+    // The group's title and caption in the lobby.
+    let lobby = Memo::new(move |_| {
+        let host = presence.is_host();
+        let visible = presence.peers.with(Vec::len);
+        let length = lobby_length(presence);
+        presence.group.with(|g| {
+            g.as_ref()
+                .map(|g| lobby_text(g, host, visible, length))
+                .unwrap_or_default()
+        })
     });
-    let hero_caption = Signal::derive(move || {
-        if group_mode.get() {
+    let hero_title = Signal::derive(move || match view.get() {
+        View::Idle | View::Busy => "Ready to test".to_string(),
+        View::Waiting => format!("Waiting for {} to finish", test.busy_names()),
+        View::Running => match test.phase.get() {
+            Phase::Idle | Phase::Pause => "Connecting".to_string(),
+            p => phase_name(p).to_string(),
+        },
+        View::Done => test
+            .scores
+            .get()
+            .and_then(|s| verdict::headline(&s))
+            .unwrap_or_else(|| "Test finished".to_string()),
+        View::Failed if test.message.with(|m| m == STOPPED) => "Test stopped".to_string(),
+        View::Failed => "The test didn't finish".to_string(),
+        View::Invited => presence.invite.with(|i| {
+            i.as_ref()
+                .map(|i| format!("{} wants to test together", i.host))
+                .unwrap_or_default()
+        }),
+        View::Lobby => lobby.with(|l| l.0.clone()),
+        View::Group => match stage.get() {
+            GroupStage::Countdown { .. } => "Starting together in".to_string(),
+            GroupStage::Done => presence
+                .group_result
+                .with(|r| r.as_ref().map(verdict::group_headline))
+                .unwrap_or_default(),
+            GroupStage::Waiting => "Collecting results".to_string(),
+            GroupStage::Failed(_) => "This device dropped out".to_string(),
+            _ => match group_phase.get() {
+                Phase::Download => "Total download",
+                Phase::Upload => "Total upload",
+                Phase::Latency => "Latency, together",
+                Phase::Pause => "Switching to upload",
+                _ => "Testing together",
+            }
+            .to_string(),
+        },
+    });
+    let hero_caption = Signal::derive(move || match view.get() {
+        View::Idle => test
+            .earlier_now()
+            .and_then(|e| verdict::earlier_text(&e, ui.units.get()))
+            .unwrap_or_else(|| "Measures download, upload and latency to this server.".to_string()),
+        View::Busy => format!(
+            "{} {} testing right now. Testing at the same time slows everyone down.",
+            test.busy_names(),
+            if test.busy_count() == 1 { "is" } else { "are" }
+        ),
+        View::Waiting => "Your test starts by itself when the network is free.".to_string(),
+        View::Running => {
+            let step = test
+                .current
+                .get()
+                .and_then(|i| test.steps.with(|s| s.get(i).cloned()));
+            match (&step, solo_left.get()) {
+                (Some(s), Some((left, _))) => {
+                    format!("{} · {}", phase_name(s.phase()), time_left(left))
+                }
+                (Some(s), None) => step_label(s),
+                (None, _) => "Opening connections…".into(),
+            }
+        }
+        View::Done => {
+            let compared = test.earlier.with(|e| {
+                e.as_ref()
+                    .and_then(|e| verdict::compared_text(test.download.get()?, e))
+            });
+            let secs = test.duration_ms.get().unwrap_or(0) as f64 / 1000.0;
+            let took = format!("Took {secs:.1} s.");
+            match compared {
+                Some(c) => format!("{c} {took}"),
+                None => took,
+            }
+        }
+        View::Failed if test.message.with(|m| m == STOPPED) => {
+            "Stopped before the end, so nothing was saved.".to_string()
+        }
+        View::Failed => test.message.get(),
+        View::Invited => presence
+            .invite
+            .with(|i| i.as_ref().map(invite_caption).unwrap_or_default()),
+        View::Lobby => lobby.with(|l| l.1.clone()),
+        View::Group => {
             let n = presence.group_members.with(Vec::len);
-            return match stage.get() {
+            match stage.get() {
                 GroupStage::Countdown { .. } => format!("{n} devices start at the same moment."),
                 GroupStage::Waiting => "Waiting for every device's result…".to_string(),
                 GroupStage::Failed(e) => e,
-                GroupStage::Done => {
-                    let unit = ui.units.get();
-                    let up = presence
-                        .group_result
-                        .with(|r| r.as_ref().and_then(|r| r.aggregate_upload_bps));
-                    let (u, uu) = format_rate(up.unwrap_or(f64::NAN), unit);
-                    format!("{n} devices · Total upload {u} {uu}")
-                }
-                GroupStage::Running => match group_left.get() {
-                    Some((left, _)) => {
-                        format!("{n} devices · {}", time_left(left))
-                    }
+                GroupStage::Done => presence
+                    .group_result
+                    .with(|r| {
+                        r.as_ref()
+                            .map(|r| verdict::group_caption(r, ui.units.get()))
+                    })
+                    .unwrap_or_default(),
+                _ => match group_left.get() {
+                    Some((left, _)) => format!("{n} devices · {}", time_left(left)),
                     None => format!("{n} devices, measured by the server"),
                 },
-                _ => format!("{n} devices, measured by the server"),
-            };
-        }
-        match status.get() {
-            RunStatus::Idle => "Measures download, upload and latency to this server.".to_string(),
-            RunStatus::Running => {
-                let step = test
-                    .current
-                    .get()
-                    .and_then(|i| test.steps.with(|s| s.get(i).cloned()));
-                match (&step, solo_left.get()) {
-                    (Some(s), Some((left, _))) => {
-                        format!("{} · {}", phase_name(s.phase()), time_left(left))
-                    }
-                    (Some(s), None) => step_label(s),
-                    (None, _) => "Opening connections…".into(),
-                }
             }
-            RunStatus::Done => {
-                let unit = ui.units.get();
-                let (u, uu) = format_rate(test.upload.get().unwrap_or(f64::NAN), unit);
-                let (l, lu) = format_ms(test.latency.get().unwrap_or(f64::NAN));
-                let secs = test.duration_ms.get().unwrap_or(0) as f64 / 1000.0;
-                format!("Upload {u} {uu} · Latency {l} {lu} · {secs:.1} s")
+        }
+    });
+
+    // The stage: who is on it and what the streams show.
+    let lanes = Memo::new(move |_| {
+        let me = presence.session.get();
+        match view.get() {
+            View::Group if group_done.get() => presence.group_result.with(|r| {
+                r.as_ref()
+                    .map(|r| stage::result_lanes(r, me, ui.units.get()))
+                    .unwrap_or_default()
+            }),
+            View::Group => {
+                let ready = stage.with(|s| matches!(s, GroupStage::Countdown { .. }));
+                presence
+                    .group_members
+                    .with(|m| presence.peers.with(|p| stage::group_lanes(m, p, me, ready)))
             }
-            RunStatus::Failed => test.message.get(),
-        }
-    });
-    let flow_mode = Signal::derive(move || {
-        let phase = if group_mode.get() {
-            group_phase.get()
-        } else if status.get() == RunStatus::Running {
-            test.phase.get()
-        } else {
-            Phase::Idle
-        };
-        match phase {
-            Phase::Latency => FlowMode::Latency,
-            Phase::Download => FlowMode::Download,
-            Phase::Upload => FlowMode::Upload,
-            _ => FlowMode::Idle,
-        }
-    });
-    let flow_bps = Signal::derive(move || {
-        if group_mode.get() {
-            group_total.get()
-        } else {
-            test.live_bps.get()
-        }
-    });
-    // Other devices' transfers, faint in their colors.
-    let others_flow = Signal::derive(move || {
-        presence.peers.with(|peers| {
-            peers
-                .iter()
-                .filter(|p| !p.is_you)
-                .filter_map(|p| match p.state {
-                    PeerState::Testing {
-                        phase,
-                        down_bps,
-                        up_bps,
-                        ..
-                    } => {
-                        let (mode, bps) = match phase {
-                            Phase::Download => (FlowMode::Download, down_bps),
-                            Phase::Upload => (FlowMode::Upload, up_bps),
-                            _ => return None,
-                        };
-                        let slot = match presence.color(p.id) {
-                            Series::Device(n) => n,
-                            _ => 1,
-                        };
-                        Some(OtherFlow { slot, mode, bps })
+            v => presence.peers.with(|peers| {
+                presence.order.with(|order| match v {
+                    View::Lobby => presence.group.with(|g| {
+                        g.as_ref()
+                            .map(|g| stage::lobby_lanes(&g.members, g.host, peers, order, me))
+                            .unwrap_or_default()
+                    }),
+                    View::Invited => presence.invite.with(|i| {
+                        i.as_ref()
+                            .map(|i| stage::invite_lanes(peers, order, &i.host))
+                            .unwrap_or_default()
+                    }),
+                    v => {
+                        let live = (v == View::Running)
+                            .then(|| (test.phase.get(), test.live_bps.get().unwrap_or(0.0)));
+                        ui.device_name
+                            .with(|name| stage::solo_lanes(peers, order, name, live))
                     }
-                    PeerState::Idle => None,
                 })
-                .collect()
-        })
+            }),
+        }
     });
+    let flow_mode = Signal::derive(move || match view.get() {
+        View::Group => match stage.get() {
+            GroupStage::Countdown { .. } => FlowMode::Pinging,
+            GroupStage::Done => FlowMode::Settled,
+            _ if group_phase.get() == Phase::Latency => FlowMode::Pinging,
+            _ => FlowMode::Idle,
+        },
+        View::Running => match test.phase.get() {
+            Phase::PacketLoss => FlowMode::PacketLoss,
+            // Alone, each probe is drawn as its own wave.
+            Phase::Latency if lanes.with(Vec::len) > 1 => FlowMode::Pinging,
+            _ => FlowMode::Idle,
+        },
+        _ => FlowMode::Idle,
+    });
+    let lost = Signal::derive(move || test.loss_counts.get().map_or(0, |c| u64::from(c.lost)));
+
     let vt_name = Signal::derive(move || match test.save.get() {
-        SaveState::Saved(id) if !group_mode.get() => format!("run-{id}"),
-        _ => "hero-number".to_string(),
+        SaveState::Saved(id) => format!("run-{id}"),
+        _ => String::new(),
     });
-
-    let button_label = move || match status.get() {
-        RunStatus::Idle => "Start",
-        RunStatus::Running => "Stop",
-        RunStatus::Done | RunStatus::Failed => "Test again",
-    };
-    let in_group = Memo::new(move |_| presence.group.with(Option::is_some));
-
-    let phase_is = move |p: Phase| Signal::derive(move || running.get() && test.phase.get() == p);
     let loaded_detail = move |v: RwSignal<Vec<f64>>| {
         Signal::derive(move || {
             v.with(|v| crate::model::stats::median(v)).map(|m| {
                 let (s, u) = format_ms(m);
-                format!("Under load {s} {u}")
+                format!("{s} {u} under load")
             })
         })
     };
@@ -987,19 +1145,24 @@ pub fn TestPage() -> impl IntoView {
                     .or_else(|| under_load.get())
             })
         };
-    let loss_detail = Signal::derive(move || match (test.loss_counts.get(), status.get()) {
-        (Some(c), _) => Some(format!("{} of {} lost", c.lost, c.sent)),
-        (None, RunStatus::Done) => Some("Unavailable".into()),
-        _ => None,
+    let loss_detail = Signal::derive(move || {
+        test.loss_counts
+            .get()
+            .map(|c| format!("{} of {} lost", c.lost, c.sent))
     });
-    let latency_detail = Signal::derive(move || {
-        let n = test.latency_samples.with(Vec::len);
-        (n > 0).then(|| format!("Median of {n} probes"))
+    let jitter_detail = Signal::derive(move || {
+        test.jitter.get().map(|j| {
+            let (s, u) = format_ms(j);
+            format!("{s} {u} jitter")
+        })
     });
     let loss_reason = Signal::derive(move || {
         test.steps
             .with(|s| loss_reason(&test.profile_name.get(), s))
     });
+    let has_result = Memo::new(move |_| test.result.with(Option::is_some));
+    let show_chart =
+        Memo::new(move |_| view.get() == View::Done && test.live_points.with(|p| !p.is_empty()));
 
     view! {
         <div
@@ -1007,301 +1170,239 @@ pub fn TestPage() -> impl IntoView {
             class:is-revealed=move || done.get() && !group_mode.get()
             class:is-group=move || group_mode.get()
         >
-            <Hero
-                title=hero_title
-                value=hero_value
-                kind=hero_kind
-                caption=hero_caption
-                ring=ring
-                timeline=timeline_steps
-                flow_mode=flow_mode
-                flow_bps=flow_bps
-                pulses=test.pulses
-                idle=Signal::derive(move || {
-                    if group_mode.get() {
-                        matches!(stage.get(), GroupStage::Countdown { .. })
-                    } else {
-                        status.get() == RunStatus::Idle
+            <section class="hero test-hero" aria-labelledby="hero-title">
+                <HeroTop
+                    title=hero_title
+                    headline=headline
+                    value=hero_value
+                    kind=hero_kind
+                    countdown=countdown
+                    caption=hero_caption
+                    ring=ring
+                    notes=move || view! { <HeroNotes test=test view=view/> }
+                >
+                    {move || match view.get() {
+                        View::Invited => view! { <InviteActions/> }.into_any(),
+                        View::Lobby => view! { <LobbyActions/> }.into_any(),
+                        View::Group => view! { <GroupActions/> }.into_any(),
+                        View::Waiting => view! { <WaitingActions test=test/> }.into_any(),
+                        _ => ().into_any(),
+                    }}
+                    <Show when=move || solo.get() && view.get() != View::Waiting>
+                        <SoloActions test=test view=view/>
+                    </Show>
+                    <Show when=move || test.history_on() && !group_mode.get()>
+                        <LabelPicker label=test.label device_id=ui.device_id disabled=running/>
+                    </Show>
+                </HeroTop>
+
+                <Show
+                    when=move || show_chart.get()
+                    fallback=move || {
+                        view! { <Stage lanes=lanes mode=flow_mode pulses=test.pulses lost=lost/> }
                     }
-                })
-                others=others_flow
-                vt_name=vt_name
-            >
-                <Countdown/>
-                {move || {
-                    if group_mode.get() {
-                        view! { <GroupActions/> }.into_any()
-                    } else {
-                        view! {
-                            <div class="hero-actions">
-                                <Show when=move || test.history_on()>
-                                    <LabelPicker
-                                        label=test.label
-                                        device_id=ui.device_id
-                                        disabled=running
-                                    />
-                                </Show>
-                                <button
-                                    type="button"
-                                    class="start-button"
-                                    class:is-idle=move || status.get() == RunStatus::Idle && !test.waiting.get()
-                                    class:is-running=running
-                                    disabled=move || in_group.get() && !running.get()
-                                    on:click=move |_| test.request_start()
-                                >
-                                    {button_label}
-                                </button>
-                                <BusyPrompt test=test/>
-                                <SaveNotice test=test/>
-                                {move || {
-                                    test.shared
-                                        .get()
-                                        .filter(|_| done.get())
-                                        .map(|d| view! { <SharedBadge detail=d long=true/> })
-                                }}
-                            </div>
-                        }
-                            .into_any()
-                    }
-                }}
-            </Hero>
+                >
+                    <div class="stage-chart">
+                        <LiveArea
+                            points=test.live_points
+                            ticks=test.payload_ticks
+                            empty_text=Signal::stored(String::new())
+                        />
+                    </div>
+                </Show>
+
+                <Show when=move || solo.get()>
+                    <ol class="phase-strip" aria-label="Test phases and results">
+                        <PhaseCell
+                            steps=phase_steps
+                            phase=Phase::Latency
+                            info=INFO_LATENCY_JITTER
+                            kind=MetricKind::Ms
+                            value=test.latency
+                            detail=jitter_detail
+                            running=running
+                            finished=has_result
+                        />
+                        <PhaseCell
+                            steps=phase_steps
+                            phase=Phase::Download
+                            info=INFO_DOWNLOAD
+                            kind=MetricKind::Rate
+                            value=test.download
+                            detail=rate_detail(test.down_loaded, |s| (s.download_peak_bps, s.download_avg_bps))
+                            running=running
+                            finished=has_result
+                            vt_name=vt_name
+                        />
+                        <PhaseCell
+                            steps=phase_steps
+                            phase=Phase::Upload
+                            info=INFO_UPLOAD
+                            kind=MetricKind::Rate
+                            value=test.upload
+                            detail=rate_detail(test.up_loaded, |s| (s.upload_peak_bps, s.upload_avg_bps))
+                            running=running
+                            finished=has_result
+                        />
+                        <PhaseCell
+                            steps=phase_steps
+                            phase=Phase::PacketLoss
+                            info=INFO_LOSS
+                            kind=MetricKind::Percent
+                            value=test.packet_loss
+                            detail=loss_detail
+                            running=running
+                            finished=has_result
+                        />
+                    </ol>
+                </Show>
+            </section>
 
             <p class="visually-hidden" aria-live="polite" role="status">
                 {move || test.announce.get()}
             </p>
 
-            <Show when=move || !group_mode.get()>
+            // The stage lists the devices in a lobby and a group test.
+            <Show when=move || solo.get()>
                 <DevicesPanel busy=running/>
             </Show>
 
             <Show
                 when=move || !group_mode.get()
                 fallback=move || {
-                    view! {
-                        <Show
-                            when=move || group_done.get()
-                            fallback=|| view! { <GroupLanes/> }
-                        >
-                            {move || {
-                                presence
-                                    .group_result
-                                    .get()
-                                    .map(|r| {
-                                        view! { <GroupResultView result=r me=presence.session.get_untracked().unwrap_or_default()/> }
-                                    })
-                            }}
-                        </Show>
-                    }
+                    presence
+                        .group_result
+                        .get()
+                        .filter(|_| group_done.get())
+                        .map(|r| {
+                            view! { <GroupResultView result=r me=presence.session.get_untracked().unwrap_or_default()/> }
+                        })
                 }
             >
-                <section class="card live-card" aria-label="Live throughput">
-                    <LiveArea
-                        points=test.live_points
-                        ticks=test.payload_ticks
-                        empty_text=Signal::derive(move || {
-                            if running.get() {
-                                "Waiting for the first transfer…".to_string()
-                            } else {
-                                "Throughput appears here while the test runs.".to_string()
-                            }
-                        })
+                <Show when=move || has_result.get()>
+                    <QualityCard
+                        scores=test.scores
+                        summary=Signal::derive(move || test.result.with(|r| r.as_ref().map(|r| r.summary)))
                     />
-                </section>
-
-                <section class="metric-grid" aria-label="Results">
-                    <MetricTile
-                        label="Download"
-                        info=INFO_DOWNLOAD
-                        kind=MetricKind::Rate
-                        value=test.download
-                        series=Series::Download
-                        samples=test.down_samples
-                        detail=rate_detail(test.down_loaded, |s| (s.download_peak_bps, s.download_avg_bps))
-                        active=phase_is(Phase::Download)
-                        index=0
-                    />
-                    <MetricTile
-                        label="Upload"
-                        info=INFO_UPLOAD
-                        kind=MetricKind::Rate
-                        value=test.upload
-                        series=Series::Upload
-                        samples=test.up_samples
-                        detail=rate_detail(test.up_loaded, |s| (s.upload_peak_bps, s.upload_avg_bps))
-                        active=phase_is(Phase::Upload)
-                        index=1
-                    />
-                    <MetricTile
-                        label="Latency"
-                        info=INFO_LATENCY
-                        kind=MetricKind::Ms
-                        value=test.latency
-                        series=Series::Latency
-                        samples=test.latency_samples
-                        detail=latency_detail
-                        active=phase_is(Phase::Latency)
-                        index=2
-                    />
-                    <MetricTile
-                        label="Jitter"
-                        info=INFO_JITTER
-                        kind=MetricKind::Ms
-                        value=test.jitter
-                        series=Series::Latency
-                        samples=test.jitter_samples
-                        active=phase_is(Phase::Latency)
-                        index=3
-                    />
-                    <MetricTile
-                        label="Packet loss"
-                        info=INFO_LOSS
-                        kind=MetricKind::Percent
-                        value=test.packet_loss
-                        detail=loss_detail
-                        active=phase_is(Phase::PacketLoss)
-                        index=4
-                    />
-                </section>
-
-                <div class="card-row">
-                    <QualityCard scores=test.scores/>
-                    <ServerCard
-                        info=test.info
-                        transport=ui.transport
-                        profile=Signal::derive(move || {
-                            if ui.is_timed() {
-                                format!("Timed · {} each way", format_length(ui.effective_timed_ms()))
-                            } else {
-                                ui.profile.get()
-                            }
-                        })
-                        streams=ui.streams
-                    />
-                </div>
-
-                <Show when=move || test.result.with(Option::is_some)>
-                    <ResultDetails result=test.result loss_reason=loss_reason/>
                 </Show>
+                <details class="fold">
+                    <summary>
+                        <span class="fold-chevron" aria-hidden="true">{icons::chevron_down()}</span>
+                        {move || {
+                            if has_result.get() { "Every measurement and the server" } else { "Server and connection" }
+                        }}
+                    </summary>
+                    <div class="fold-body">
+                        <Show when=move || has_result.get()>
+                            <ResultDetails result=test.result loss_reason=loss_reason/>
+                        </Show>
+                        <ServerCard
+                            info=test.info
+                            transport=ui.transport
+                            profile=Signal::derive(move || {
+                                if ui.is_timed() {
+                                    format!("Timed · {} each way", format_length(ui.effective_timed_ms()))
+                                } else {
+                                    ui.profile.get()
+                                }
+                            })
+                            streams=ui.streams
+                        />
+                    </div>
+                </details>
             </Show>
         </div>
     }
 }
 
-/// Group test controls in the hero: Leave while running, Done afterwards.
+/// Start, Stop, Test again; with others testing, "Start when free".
 #[component]
-fn GroupActions() -> impl IntoView {
-    let presence = use_presence();
-    let stage = presence.stage;
+fn SoloActions(test: TestController, view: Memo<View>) -> impl IntoView {
+    let in_group = Memo::new(move |_| test.presence.group.with(Option::is_some));
+    let running = Memo::new(move |_| view.get() == View::Running);
     view! {
-        <div class="hero-actions">
-            {move || match stage.get() {
-                GroupStage::Done | GroupStage::Failed(_) => {
-                    view! {
-                        <button
-                            type="button"
-                            class="start-button"
-                            on:click=move |_| presence.leave_group()
-                        >
-                            "Done"
-                        </button>
-                    }
-                        .into_any()
-                }
-                _ => {
-                    view! {
-                        <button
-                            type="button"
-                            class="start-button is-running"
-                            on:click=move |_| presence.leave_group()
-                        >
-                            "Leave"
-                        </button>
-                    }
-                        .into_any()
-                }
-            }}
+        <div class="hero-buttons">
+            <button
+                type="button"
+                class="start-button"
+                class:is-idle=move || view.get() == View::Idle
+                class:is-running=move || running.get()
+                disabled=move || in_group.get() && !running.get()
+                on:click=move |_| test.request_start()
+            >
+                {move || match view.get() {
+                    View::Running => "Stop",
+                    View::Done | View::Failed => "Test again",
+                    View::Busy => "Start when free",
+                    _ => "Start",
+                }}
+            </button>
+            <Show when=move || view.get() == View::Busy>
+                <TestAnyway test=test/>
+            </Show>
         </div>
     }
 }
 
-/// "Other devices are testing": Wait for them / Test anyway (SPEC §7.11).
 #[component]
-fn BusyPrompt(test: TestController) -> impl IntoView {
+fn WaitingActions(test: TestController) -> impl IntoView {
+    view! {
+        <div class="hero-buttons">
+            <TestAnyway test=test/>
+            <button
+                type="button"
+                class="pill-button pill-ghost"
+                on:click=move |_| test.waiting.set(false)
+            >
+                "Cancel"
+            </button>
+        </div>
+    }
+}
+
+/// Starts although other devices are testing (SPEC §7.11).
+#[component]
+fn TestAnyway(test: TestController) -> impl IntoView {
+    view! {
+        <button type="button" class="pill-button pill-ghost test-anyway" on:click=move |_| test.toggle()>
+            "Test anyway"
+        </button>
+    }
+}
+
+/// Lines under the caption: other devices during a run, and what happened to
+/// a finished one.
+#[component]
+fn HeroNotes(test: TestController, view: Memo<View>) -> impl IntoView {
     let presence = test.presence;
-    let names = move || {
-        let others = presence.others_testing();
-        let hidden = presence.hidden_active.get();
-        let mut parts: Vec<String> = others.iter().map(|p| p.device_name.clone()).collect();
-        if hidden > 0 {
-            parts.push(if hidden == 1 {
-                "a hidden device".to_string()
-            } else {
-                format!("{hidden} hidden devices")
-            });
+    let sharing = Memo::new(move |_| {
+        let busy = test.busy_count();
+        if view.get() != View::Running || busy == 0 {
+            return None;
         }
-        match parts.len() {
-            0 => "Another device".to_string(),
-            1 => parts.remove(0),
-            _ => {
-                let last = parts.pop().unwrap_or_default();
-                format!("{} and {last}", parts.join(", "))
-            }
-        }
-    };
-    let busy = Signal::derive(move || {
-        presence.others_testing().len() + presence.hidden_active.get() as usize
+        let rate: f64 = presence
+            .others_testing()
+            .iter()
+            .filter_map(|p| peer_rate(&p.state))
+            .sum();
+        let verb = if busy == 1 { "is" } else { "are" };
+        let names = test.busy_names();
+        Some(if rate > 0.0 {
+            let used = verdict::rate_text(rate, test.ui.units.get());
+            format!("{names} {verb} using {used} at the same time.")
+        } else {
+            format!("{names} {verb} testing at the same time.")
+        })
     });
     view! {
-        {move || {
-            if test.waiting.get() {
-                view! {
-                    <div class="busy-prompt is-waiting" role="status">
-                        <span class="spinner" aria-hidden="true"></span>
-                        <p>{format!("Waiting for {} to finish…", names())}</p>
-                        <button
-                            type="button"
-                            class="link-button"
-                            on:click=move |_| test.waiting.set(false)
-                        >
-                            "Cancel"
-                        </button>
-                    </div>
-                }
-                    .into_any()
-            } else if test.prompt.get() {
-                let verb = if busy.get() == 1 { "is" } else { "are" };
-                view! {
-                    <div class="busy-prompt" role="alertdialog" aria-labelledby="busy-text">
-                        <p id="busy-text">
-                            <strong>{format!("{} {verb} testing right now.", names())}</strong>
-                            " Testing at the same time shares the network, so both results come out lower."
-                        </p>
-                        <div class="busy-actions">
-                            <button
-                                type="button"
-                                class="pill-button pill-sm"
-                                on:click=move |_| {
-                                    test.prompt.set(false);
-                                    test.waiting.set(true);
-                                }
-                            >
-                                "Wait for them"
-                            </button>
-                            <button
-                                type="button"
-                                class="pill-button pill-sm pill-ghost"
-                                on:click=move |_| test.toggle()
-                            >
-                                "Test anyway"
-                            </button>
-                        </div>
-                    </div>
-                }
-                    .into_any()
-            } else {
-                ().into_any()
-            }
-        }}
+        {move || sharing.get().map(|t| view! { <p class="hero-note">{t}</p> })}
+        <Show when=move || view.get() == View::Lobby>
+            <LobbyLength/>
+        </Show>
+        <Show when=move || view.get() == View::Done>
+            {move || test.shared.get().map(|d| view! { <SharedBadge detail=d long=true/> })}
+            <SaveNotice test=test/>
+        </Show>
     }
 }
 

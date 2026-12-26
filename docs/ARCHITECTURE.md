@@ -86,10 +86,11 @@ contrib/           systemd unit, launchd agent, Windows notes
 
 ### `pages/` and `components/`
 
-`pages/test.rs` is the main page: hero with the packet-flow canvas and phase timeline, label
-picker and Start button, live chart, metric tiles, network quality and server cards, the
-Devices panel, and the detail charts after a run. It starts the engine, turns engine events
-into signals, and saves finished runs. The other pages:
+`pages/test.rs` is the main page: the hero (title, live number, controls), the stage with the
+live streams, the phase strip with the results, the Devices row, and after a run the network
+quality and the detail charts. It starts the engine, turns engine events into signals, and
+saves finished runs. One `View` value (idle, busy, waiting, running, done, invited, lobby,
+group…) decides what the hero, the stage and the controls show. The other pages:
 
 | Page | Route | Contents |
 |---|---|---|
@@ -99,9 +100,10 @@ into signals, and saves finished runs. The other pages:
 | `pages/api.rs` | – | The JSON client for the REST API |
 
 Notable components: `presence` (the page-wide presence context: one `/ws/control` client per
-page, provided by `App`), `devices_panel` and `group_view` (Devices panel and the
-"Test together" countdown, live lanes and result), and `result_view` (pieces shared by the
-test and run pages). Components only read signals and tokens (`style/`); they never measure
+page, provided by `App`), `stage` (who is in the current test; `motion/stream` draws the lines
+between them), `devices_panel`, `lobby` and `group_view` (the Devices row, and the "Test
+together" invite, lobby and result), `verdict` (the sentences about a result), and
+`result_view` (pieces shared by the test and run pages). Components only read signals and tokens (`style/`); they never measure
 anything themselves, so the animation stays off the measurement path.
 
 ## Life of a test
@@ -139,12 +141,13 @@ anything themselves, so the animation stays off the measurement path.
 
 - **Presence** (`server::presence`): one `Peer` per session with a control socket. Name and
   kind come from the control `Hello`, label and phase from the last `Status`, and live rates
-  from the registry's 250 ms samples. A snapshot goes to every control socket at most 4 times
+  from the registry's 250 ms samples, over the last second. A snapshot goes to every control socket at most 4 times
   a second, and only when something changed. Hidden devices are left out of other lists and
   only counted.
 - **Groups** (`server::groups`): `GroupCreate` → invites to every other control socket →
   `GroupJoin` → the host's `GroupStart` sends every member
-  `GroupStart{starts_in_ms: 3000, plan: concurrent}`. All members run the time-based
+  `GroupStart{starts_in_ms: 3000, plan: concurrent}`. Until the test runs, the end of an
+  invite (started, cancelled, expired) also goes to every control socket. All members run the time-based
   `concurrent` profile (3 s latency, 10 s download, 2 s pause, 10 s upload). The server
   measures each member from its own byte counters over aligned windows, waits briefly for the
   members' posted runs (for loaded latency), computes the aggregate, shares, Jain's fairness

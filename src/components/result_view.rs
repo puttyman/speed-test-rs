@@ -20,6 +20,8 @@ pub const INFO_UPLOAD: &str =
     "How fast data reaches the server: the 90th percentile of all upload requests.";
 pub const INFO_LATENCY: &str =
     "The time a small message takes to reach the server and come back, on an idle network.";
+/// The test page shows both in one cell.
+pub const INFO_LATENCY_JITTER: &str = "The time a small message takes to reach the server and come back, on an idle network. Jitter is how much that varies.";
 pub const INFO_JITTER: &str = "How much latency varies between measurements.";
 pub const INFO_LOSS: &str = "The share of small WebRTC packets that never arrived.";
 
