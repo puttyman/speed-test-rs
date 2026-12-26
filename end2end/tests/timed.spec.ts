@@ -76,6 +76,11 @@ test("a timed run counts down and reports peak and average", async ({ page, requ
   // Every phase is done.
   await expect(page.locator(".phase-cell.is-done")).toHaveCount(4);
 
+  // The stream made room for the throughput chart.
+  await expect(page.locator(".stage-chart .chart-svg .series-download")).not.toHaveCount(0);
+  await expect(page.locator(".stage-chart .chart-svg .series-upload")).not.toHaveCount(0);
+  await expect(page.locator(".stage")).toHaveCount(0);
+
   // The saved run carries the new summary fields and a throughput series.
   await expect(page.locator(".save-notice .saved")).toBeVisible({ timeout: 10_000 });
   const list = await (await request.get(`${BASE}/api/runs?label=${encodeURIComponent(label)}&limit=5`)).json();

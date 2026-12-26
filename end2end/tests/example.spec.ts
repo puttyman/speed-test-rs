@@ -51,9 +51,8 @@ for (const transport of ["websocket", "http"]) {
       await expect(cell).toHaveClass(/is-done/);
       await expect(cell.locator(".value")).toHaveText(/^\d/);
     }
-    // The stream made room for the throughput chart, and the scores say why.
-    await expect(page.locator(".stage-chart .chart-svg .series-download")).not.toHaveCount(0);
-    await expect(page.locator(".stage")).toHaveCount(0);
+    // The scores say why. (No chart check here: on a fast machine this run is over before
+    // the first live reading; timed.spec.ts covers the chart.)
     await expect(page.locator(".quality-list li")).toHaveCount(3);
     await expect(page.locator(".quality-hint").first()).toHaveText(/4K stream/);
     // Every measurement is one click away.
