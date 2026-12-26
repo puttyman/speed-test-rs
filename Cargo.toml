@@ -101,7 +101,7 @@ mime_guess = { version = "2", optional = true }
 open = { version = "5.4", optional = true }
 qrcode = { version = "0.14", default-features = false, optional = true }
 rust-embed = { version = "8.13", features = ["interpolate-folder-path"], optional = true }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"], optional = true }
 socket2 = { version = "0.6", optional = true }
 # WebRTC packet-loss echo endpoint (SPEC §5.7). aws-lc-rs is str0m's default provider; dimpl
 # (str0m's DTLS) pulls aws-lc-rs in for certificate generation with every provider anyway.

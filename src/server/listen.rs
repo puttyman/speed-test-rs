@@ -75,7 +75,7 @@ pub fn bind_all(addrs: &[SocketAddr]) -> io::Result<Vec<TcpListener>> {
 }
 
 /// Loads a PEM certificate chain and private key into a rustls server configuration
-/// (ring crypto provider, HTTP/1.1 ALPN).
+/// (aws-lc-rs crypto provider, HTTP/1.1 ALPN).
 pub fn load_tls(cert: &Path, key: &Path) -> Result<RustlsConfig, String> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -89,7 +89,7 @@ pub fn load_tls(cert: &Path, key: &Path) -> Result<RustlsConfig, String> {
     let key = PrivateKeyDer::from_pem_file(key)
         .map_err(|e| format!("cannot read TLS key {}: {e}", key.display()))?;
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS setup failed: {e}"))?

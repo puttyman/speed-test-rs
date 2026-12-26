@@ -1047,7 +1047,7 @@ fn summary_deltas(reference: &Summary, value: &Summary) -> SummaryDeltas {
         let abs = v - r;
         Some(Delta {
             abs,
-            ratio: (r != 0.0).then(|| abs / r),
+            ratio: (r != 0.0).then_some(abs / r),
             better: (abs != 0.0).then_some((abs > 0.0) == higher_is_better),
         })
     };
