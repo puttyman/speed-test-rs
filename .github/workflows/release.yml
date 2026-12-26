@@ -246,11 +246,12 @@ jobs:
           if [ "${RUNNER_OS}" = "Windows" ]; then exe=speed-test-rs.exe; fi
           echo "EXE=$exe" >> "$GITHUB_ENV"
           echo "BIN=target/$TARGET/release/$exe" >> "$GITHUB_ENV"
+      # Ubuntu 26.04 replaced qemu-user-static with this package.
       - name: Install QEMU user emulation
         if: matrix.qemu
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-user-static
+          sudo apt-get install -y --no-install-recommends qemu-user-binfmt
       - name: Smoke test
         if: matrix.smoke
         run: bash scripts/smoke-binary.sh "$BIN"
