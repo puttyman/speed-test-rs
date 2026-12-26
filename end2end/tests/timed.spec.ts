@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { BASE, hydrated, newDevice, runToCompletion, uid, watchErrors } from "./helpers";
+import { BASE, hydrated, newDevice, recordCaptions, runToCompletion, uid, watchErrors } from "./helpers";
 
 // Fixed-duration ("Timed") tests (SPEC §5.3, §7.8). CI keeps every speed test under 10 s,
 // so the runs use the test-only `?timed_ms=` override instead of the slider's 10 s minimum.
@@ -121,18 +121,18 @@ test("the organizer picks the group test length", async ({ browser }) => {
   await toast.locator(".toast-action", { hasText: "Join" }).click();
   await expect(guest.page.locator(".group-bar")).toContainText("4 s each way");
   await expect(host.page.locator(".member-chip")).toHaveCount(2);
+  const captions = [await recordCaptions(host.page), await recordCaptions(guest.page)];
   await host.page.locator(".group-start").click();
 
-  for (const d of [host, guest]) {
-    await expect(d.page.locator(".hero-caption")).toContainText(/\d+ s left/, { timeout: 10_000 });
-  }
-  for (const d of [host, guest]) {
+  for (const [i, d] of [host, guest].entries()) {
     const result = d.page.locator(".group-result");
     await expect(result).toBeVisible({ timeout: 40_000 });
     // 1 s latency + 4 s down + 0.5 s pause + 4 s up.
     await expect(result.locator(".group-result-head")).toContainText(/over (9|10) s/);
     await expect(result.locator(".members-table tbody tr")).toHaveCount(2);
     await expect(result.locator(".share-peak").first()).toHaveText(/^Peak \d/);
+    // The hero counted down on this device while the test ran.
+    expect(await captions[i]()).toContainEqual(expect.stringMatching(/\d+ s left/));
   }
   for (const d of [host, guest]) {
     expect(d.errors).toEqual([]);
