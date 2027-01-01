@@ -1,6 +1,6 @@
 # Two-way speed test: design
 
-Status: **approved by the owner** on 2026-12-31. Nothing is built yet. The steps are in
+Status: **approved by the owner** on 2026-12-31. Built for 0.4.0. The steps are in
 [the build plan](../plans/2026-12-31-two-way-speed-test.md).
 
 Lines marked **(my call)** were decided while writing this, not by the project owner. Each

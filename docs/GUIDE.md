@@ -40,6 +40,14 @@ The full design is in [`SPEC.md`](SPEC.md).
   sizes. The result adds the **peak** (best second) and the **average** speed, and the
   throughput-over-time chart (also on the saved run's page) shows dips, QoS shaping or
   throttling that a short burst misses.
+- **Two-way speed test.** Downloads and uploads **at the same time**, as when a file downloads
+  while a video uploads to YouTube. Off by default. Switch it on in any of three places: under
+  the **Start** button, in the settings, or next to the length in the **Test together** lobby
+  (there it applies to that group test only). It runs last and adds 5 s (`quick`), 10 s
+  (`standard`, `extended`, group tests) or the length you picked for a timed test. The result
+  shows each speed alone and with both directions busy, and the delay. The graph shows both
+  lines over each other, the history marks such runs, and compare and the CSV export have the
+  values. [How to read it](#reading-a-two-way-result).
 - **HTTP cross-check.** A second transport uses Cloudflare's own method (`GET /api/__down`,
   `POST /api/__up`, timed with the browser's Resource Timing API) so you can compare both.
 - **Latency, jitter and bufferbloat.** Idle latency and jitter from ping/pong on a dedicated
@@ -311,6 +319,25 @@ before trusting a number:
   with a long length on several devices.
 - **VPNs and proxies** on the client route traffic away from the LAN. Turn them off while
   testing.
+
+### Reading a two-way result
+
+- **On Wi-Fi, both directions usually slow down.** They share the same air, so the two speeds
+  together are often close to what one direction reaches alone. That is normal. A direction that
+  nearly stops, or a delay that grows to hundreds of milliseconds, is what you would notice in a
+  call while something uploads.
+- **A wired connection should stay close to full speed** in both directions, because it has a
+  separate path for each.
+- **A slow phone or laptop can be the limit too.** Moving data both ways is more work for its
+  processor. Test with another device before blaming the access point.
+- **It measures the path to this server**, not your internet plan.
+- **Percentages need a fair comparison.** The `quick` profile only moves small files, and HTTP
+  mode with more than 2 streams has to use fewer of them in both directions, so those results show
+  the two-way speeds without one. Use the `standard` profile to compare.
+- Two-way speeds are averages of what really got through. They are kept apart: download, upload,
+  latency under load and the ratings are the same as without the stage.
+- **Going back to 0.3.x** keeps your history readable, but editing a run's label or notes there
+  removes its two-way values.
 
 ## Security
 
