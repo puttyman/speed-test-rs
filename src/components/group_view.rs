@@ -401,6 +401,9 @@ mod tests {
             incomplete: false,
             download_peak_bps: None,
             upload_peak_bps: None,
+            two_way_download_bps: None,
+            two_way_upload_bps: None,
+            two_way_latency_ms: None,
             series: series
                 .iter()
                 .map(|&(t_ms, down_bps, up_bps)| RateSample {

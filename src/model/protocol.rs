@@ -445,6 +445,9 @@ mod tests {
                 series: vec![],
                 download_peak_bps: Some(3.2e8),
                 upload_peak_bps: None,
+                two_way_download_bps: None,
+                two_way_upload_bps: None,
+                two_way_latency_ms: None,
             }],
             None,
         );

@@ -266,6 +266,7 @@ async fn run_inner(
         scores: summary.scores(),
         points: m.points(config),
         phases: ramp.phase_records(),
+        two_way: m.two_way.as_ref().map(|t| t.record),
         duration_ms: (now() - t0).max(0.0) as u64,
     })
 }

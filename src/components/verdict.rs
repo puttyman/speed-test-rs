@@ -293,6 +293,9 @@ mod tests {
             incomplete: down.is_none(),
             download_peak_bps: None,
             upload_peak_bps: None,
+            two_way_download_bps: None,
+            two_way_upload_bps: None,
+            two_way_latency_ms: None,
             series: Vec::new(),
         }
     }
@@ -309,6 +312,9 @@ mod tests {
             fairness_upload: None,
             server_link_bps: None,
             bottleneck_warning: false,
+            aggregate_two_way_download_bps: None,
+            aggregate_two_way_upload_bps: None,
+            two_way: None,
         }
     }
 

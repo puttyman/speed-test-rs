@@ -1037,6 +1037,10 @@ fn median_summary<'a>(summaries: impl Iterator<Item = &'a Summary> + Clone) -> S
         download_avg_bps: med(|s| s.download_avg_bps),
         upload_peak_bps: med(|s| s.upload_peak_bps),
         upload_avg_bps: med(|s| s.upload_avg_bps),
+        two_way_download_bps: med(|s| s.two_way_download_bps),
+        two_way_upload_bps: med(|s| s.two_way_upload_bps),
+        two_way_latency_ms: med(|s| s.two_way_latency_ms),
+        two_way_jitter_ms: med(|s| s.two_way_jitter_ms),
     }
 }
 
@@ -1231,6 +1235,7 @@ pub(crate) mod test_support {
                     duration_ms: None,
                 },
             ],
+            two_way: None,
             duration_ms: 18_250,
         }
     }
@@ -1686,6 +1691,9 @@ mod tests {
             series: Vec::new(),
             download_peak_bps: None,
             upload_peak_bps: None,
+            two_way_download_bps: None,
+            two_way_upload_bps: None,
+            two_way_latency_ms: None,
         };
         let result = GroupResult::compute(
             group_id,

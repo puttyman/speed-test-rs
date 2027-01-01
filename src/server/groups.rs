@@ -819,6 +819,9 @@ async fn run_group(
                 series: series(s),
                 download_peak_bps: down_w.as_ref().and_then(|w| window_peak_bps(s, w, |x| x.1)),
                 upload_peak_bps: up_w.as_ref().and_then(|w| window_peak_bps(s, w, |x| x.2)),
+                two_way_download_bps: None,
+                two_way_upload_bps: None,
+                two_way_latency_ms: None,
             }
         })
         .collect();
