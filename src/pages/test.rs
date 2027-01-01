@@ -10,7 +10,7 @@ use leptos_router::hooks::use_query_map;
 use uuid::Uuid;
 
 use crate::components::MetricKind;
-use crate::components::charts::{LiveArea, LivePoint, PayloadTick};
+use crate::components::charts::{LiveArea, LivePoint, PayloadTick, TwoWayOverlay};
 use crate::components::devices_panel::DevicesPanel;
 use crate::components::group_view::{GroupResultView, pause_title, plan_progress, use_group_total};
 use crate::components::hero::HeroTop;
@@ -33,7 +33,7 @@ use crate::components::result_view::{
 };
 use crate::components::server_card::ServerCard;
 use crate::components::stage::{self, Stage};
-use crate::components::two_way::{TwoWaySwitch, switch_note};
+use crate::components::two_way::{TwoWaySwitch, overlay, switch_note};
 use crate::components::verdict;
 use crate::model::device::default_label;
 use crate::model::history::LabelSummary;
@@ -606,10 +606,8 @@ impl TestController {
                 this.two_way_down.set(download_bps);
                 this.two_way_up.set(upload_bps);
                 this.two_way_latency.set(latency_ms);
-                if download_bps.is_some() || upload_bps.is_some() {
-                    this.two_way_window
-                        .set(Some((this.step_started.get_untracked(), elapsed())));
-                }
+                this.two_way_window
+                    .set(Some((this.step_started.get_untracked(), elapsed())));
             }
             EngineEvent::PacketLoss(counts) => {
                 this.loss_counts.set(Some(counts));
@@ -1274,6 +1272,16 @@ pub fn TestPage() -> impl IntoView {
         test.steps
             .with(|s| s.iter().any(|s| s.phase() == Phase::TwoWay))
     });
+    // This graph runs on the page's clock, which starts a little before the run's.
+    let two_way_overlay = Signal::derive(move || {
+        let (start_ms, end_ms) = test.two_way_window.get()?;
+        let overlay = test.result.with(|r| r.as_ref().and_then(overlay))?;
+        Some(TwoWayOverlay {
+            start_ms,
+            end_ms,
+            ..overlay
+        })
+    });
     let show_chart =
         Memo::new(move |_| view.get() == View::Done && test.live_points.with(|p| !p.is_empty()));
 
@@ -1321,6 +1329,7 @@ pub fn TestPage() -> impl IntoView {
                             points=test.live_points
                             ticks=test.payload_ticks
                             empty_text=Signal::stored(String::new())
+                            two_way=two_way_overlay
                         />
                     </div>
                 </Show>

@@ -1,5 +1,6 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Locator } from "@playwright/test";
 import {
+  BASE,
   fetchRun,
   hydrated,
   recordCaptions,
@@ -81,7 +82,8 @@ test("with the switch off nothing two-way is saved", async ({ page }) => {
 
 test("the strip and the big number show both directions", async ({ page }) => {
   test.setTimeout(90_000);
-  await setupTwoWay(page, `Live ${uid()}`);
+  const label = `Live ${uid()}`;
+  await setupTwoWay(page, label);
   await expect(page.locator(".phase-cell")).toHaveCount(5);
   const captions = await recordCaptions(page);
   const pairs = await recordTexts(page, ".hero-pair");
@@ -99,4 +101,15 @@ test("the strip and the big number show both directions", async ({ page }) => {
   // Turning the switch off doesn't change the result on screen.
   await page.locator('label[for="two-way-main"]').click();
   await expect(page.locator(".phase-cell")).toHaveCount(5);
+  // The graph marks the stage and the speeds alone, here and on the saved run's page.
+  await expectSections(page.locator(".stage-chart"));
+  const run = await fetchRun(page, label);
+  await page.goto(`${BASE}/runs/${run.id}`);
+  await expectSections(page.locator(".live-card"));
 });
+
+async function expectSections(chart: Locator) {
+  await expect(chart.locator(".section-shade")).toHaveCount(1);
+  await expect(chart.locator(".alone-line")).toHaveCount(2);
+  await expect(chart.locator(".section-label")).toHaveText(["Download", "Upload", "Two-way"]);
+}

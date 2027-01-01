@@ -345,6 +345,8 @@ pub fn series_points(r: &RunResult) -> Vec<super::charts::LivePoint> {
 pub fn ThroughputCard(#[prop(into)] result: Signal<Option<RunResult>>) -> impl IntoView {
     let points =
         Signal::derive(move || result.with(|r| r.as_ref().map(series_points).unwrap_or_default()));
+    let two_way =
+        Signal::derive(move || result.with(|r| r.as_ref().and_then(super::two_way::overlay)));
     view! {
         <Show when=move || points.with(|p| !p.is_empty())>
             <section class="card live-card reveal" style=reveal_style(5) aria-label="Throughput over time">
@@ -352,6 +354,7 @@ pub fn ThroughputCard(#[prop(into)] result: Signal<Option<RunResult>>) -> impl I
                     points=points
                     ticks=Signal::stored(Vec::new())
                     empty_text=Signal::stored(String::new())
+                    two_way=two_way
                 />
             </section>
         </Show>

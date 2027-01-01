@@ -3,8 +3,10 @@
 
 use leptos::prelude::*;
 
-use super::charts::Series;
+use super::charts::{Series, TwoWayOverlay};
 use super::length_slider::format_length;
+use crate::model::profile::PhaseStatus;
+use crate::model::result::RunResult;
 use crate::model::units::{Unit, format_rate};
 
 const UNAVAILABLE: &str = "Unavailable";
@@ -59,6 +61,20 @@ pub fn pair_view(parts: [(String, &'static str); 2]) -> impl IntoView {
     })
 }
 
+/// What the graph of `r` shows about its two-way stage; `None` when it had none. Without a
+/// fair comparison (see [`RunResult::two_way_comparable`]) there are no speeds "alone".
+pub fn overlay(r: &RunResult) -> Option<TwoWayOverlay> {
+    let stage = r.two_way.filter(|t| t.status != PhaseStatus::Skipped)?;
+    let fair = stage.status == PhaseStatus::Done && r.two_way_comparable();
+    let alone = |v: Option<f64>| v.filter(|v| fair && *v > 0.0);
+    Some(TwoWayOverlay {
+        start_ms: f64::from(stage.start_ms),
+        end_ms: f64::from(stage.end_ms),
+        alone_down: alone(r.summary.download_bps),
+        alone_up: alone(r.summary.upload_bps),
+    })
+}
+
 /// What the switch does and how much time it adds.
 pub fn switch_note(ms: u32) -> String {
     format!(
@@ -103,8 +119,7 @@ pub fn TwoWaySwitch(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::model::profile::PhaseStatus;
-    use crate::model::result::{RunResult, Summary, Transport, TwoWayRecord};
+    use crate::model::result::{Summary, Transport, TwoWayRecord};
 
     /// A finished run with a two-way stage.
     pub(crate) fn run() -> RunResult {
@@ -156,5 +171,25 @@ pub(crate) mod tests {
             switch_note(10_000),
             "Also downloads and uploads at the same time. Adds about 10 s."
         );
+    }
+
+    #[test]
+    fn what_the_graph_shows() {
+        let r = run();
+        let o = overlay(&r).unwrap();
+        assert_eq!((o.start_ms, o.end_ms), (20_000.0, 30_000.0));
+        assert_eq!((o.alone_down, o.alone_up), (Some(600e6), Some(520e6)));
+        // Quick's one-way speeds can't be compared: no "alone" lines.
+        let quick = RunResult {
+            profile: "quick".into(),
+            ..run()
+        };
+        let o = overlay(&quick).unwrap();
+        assert_eq!((o.alone_down, o.alone_up), (None, None));
+        let without = RunResult {
+            two_way: None,
+            ..run()
+        };
+        assert_eq!(overlay(&without), None);
     }
 }

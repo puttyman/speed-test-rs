@@ -70,7 +70,7 @@ fn fmt_adaptive(v: f64, decimals: impl Fn(f64) -> usize) -> String {
 }
 
 /// About three significant digits: 0.98, 9.84, 98.4, 984.
-fn sig3(v: f64) -> String {
+pub(crate) fn sig3(v: f64) -> String {
     fmt_adaptive(v, |x| {
         if x >= 100.0 {
             0

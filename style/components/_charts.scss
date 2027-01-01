@@ -125,6 +125,44 @@
 		fill: var(--series);
 	}
 
+	// Parts of a run with a two-way stage
+	.section-shade {
+		fill: var(--color-text);
+		fill-opacity: 0.05;
+	}
+
+	.section-edge {
+		stroke: var(--color-border);
+		stroke-width: 1;
+		shape-rendering: crispEdges;
+	}
+
+	.section-label {
+		fill: var(--color-text-muted);
+		font-size: 11px;
+	}
+
+	.is-shaded .section-label {
+		fill: var(--color-text);
+		font-weight: 600;
+	}
+
+	.alone-line {
+		stroke: var(--series, var(--color-text-muted));
+		stroke-width: 1.5;
+		stroke-dasharray: 5 4;
+	}
+
+	.alone-label {
+		fill: var(--color-text-muted);
+		font-size: 11px;
+		font-variant-numeric: tabular-nums;
+		paint-order: stroke;
+		stroke: var(--color-surface);
+		stroke-width: 3px;
+		stroke-linejoin: round;
+	}
+
 	.crosshair {
 		stroke: var(--color-text-muted);
 		stroke-width: 1;
