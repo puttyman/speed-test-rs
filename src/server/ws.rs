@@ -819,9 +819,9 @@ impl ControlCtx<'_> {
             } => self.rtc_ice(candidate, sdp_mid, sdp_m_line_index).await,
             ClientMsg::GroupCreate {
                 direction_ms,
-                two_way: _,
+                two_way,
             } => {
-                if let Err(e) = self.state.groups.create(id, direction_ms) {
+                if let Err(e) = self.state.groups.create(id, direction_ms, two_way) {
                     self.reply(e.to_msg()).await;
                 }
             }
@@ -837,13 +837,13 @@ impl ControlCtx<'_> {
             }
             ClientMsg::GroupStart {
                 direction_ms,
-                two_way: _,
+                two_way,
             } => {
                 let ctx = StartContext {
                     storage: self.state.storage.clone(),
                     client_ip: self.peer_ip,
                 };
-                if let Err(e) = self.state.groups.start(id, direction_ms, ctx) {
+                if let Err(e) = self.state.groups.start(id, direction_ms, two_way, ctx) {
                     self.reply(e.to_msg()).await;
                 }
             }

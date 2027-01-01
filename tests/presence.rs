@@ -11,12 +11,12 @@ use std::time::Duration;
 
 use futures_util::SinkExt;
 use futures_util::stream::{SplitSink, StreamExt};
-use speed_test_rs::model::profile::Profile;
+use speed_test_rs::model::profile::{PhaseStatus, Profile};
 use speed_test_rs::model::protocol::{
     ClientMsg, DeviceInfo, DeviceKind, ErrorCode, GroupState, PROTOCOL_VERSION, Peer, PeerState,
     Phase, Role, ServerMsg,
 };
-use speed_test_rs::model::result::{GroupResult, RunResult};
+use speed_test_rs::model::result::{GroupResult, RunResult, TwoWayRecord};
 use speed_test_rs::server::config::{Config, ServeArgs};
 use speed_test_rs::server::storage::Storage;
 use speed_test_rs::server::{AppState, router};
@@ -76,7 +76,8 @@ impl Server {
     }
 
     /// Opens a socket of `role` for `session` and waits for `Welcome`.
-    async fn open(&self, role: Role, session: Uuid, name: &str) -> Ws {
+    /// `protocol` is the page's protocol version (`None`: a page from before 0.4.0).
+    async fn open(&self, role: Role, session: Uuid, name: &str, protocol: Option<u32>) -> Ws {
         let path = match role {
             Role::Control => "/ws/control",
             Role::Data => "/ws/data",
@@ -95,7 +96,7 @@ impl Server {
             role,
             device,
             auth: None,
-            protocol_version: Some(PROTOCOL_VERSION),
+            protocol_version: protocol,
         };
         ws.send(Message::text(hello.to_json())).await.unwrap();
         loop {
@@ -114,8 +115,17 @@ impl Server {
     /// A control client: a background task reads (and auto-answers pings) and forwards
     /// every message with its arrival time.
     async fn client(&self, name: &str) -> Client {
+        self.client_of(name, Some(PROTOCOL_VERSION)).await
+    }
+
+    /// A page left open from before 0.4.0.
+    async fn old_client(&self, name: &str) -> Client {
+        self.client_of(name, None).await
+    }
+
+    async fn client_of(&self, name: &str, protocol: Option<u32>) -> Client {
         let session = Uuid::new_v4();
-        let ws = self.open(Role::Control, session, name).await;
+        let ws = self.open(Role::Control, session, name, protocol).await;
         let (sink, mut stream) = ws.split();
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -195,6 +205,24 @@ impl Client {
                 state: s,
                 ..
             } if *s == state => Some((*group, *host, members.clone())),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Waits for the `GroupStart` of `group` and returns its plan.
+    async fn started(&mut self, group: Uuid) -> Profile {
+        self.wait_for(Duration::from_secs(1), |m| match m {
+            ServerMsg::GroupStart { group: g, plan, .. } if *g == group => Some(plan.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Waits for the result of `group`.
+    async fn result(&mut self, group: Uuid) -> GroupResult {
+        self.wait_for(Duration::from_secs(6), |m| match m {
+            ServerMsg::GroupResult { group: g, result } if *g == group => Some(result.clone()),
             _ => None,
         })
         .await
@@ -302,6 +330,26 @@ async fn every(
         next += interval;
         sleep_until(next).await;
     }
+}
+
+/// `host` creates a group and every guest joins it.
+async fn form(host: &mut Client, guests: &mut [&mut Client], two_way: Option<bool>) -> Uuid {
+    host.send(&ClientMsg::GroupCreate {
+        direction_ms: None,
+        two_way,
+    })
+    .await;
+    let (group, _, _) = host.update(GroupState::Forming).await;
+    for g in guests.iter_mut() {
+        g.send(&ClientMsg::GroupJoin { group }).await;
+    }
+    let n = guests.len() + 1;
+    host.wait_for(Duration::from_secs(2), |m| match m {
+        ServerMsg::GroupUpdate { members, .. } if members.len() == n => Some(()),
+        _ => None,
+    })
+    .await;
+    group
 }
 
 fn names(peers: &[Peer]) -> Vec<&str> {
@@ -425,7 +473,7 @@ async fn live_rates_come_from_the_server_and_are_throttled() {
     let mut watcher = server.client("Watcher").await;
     let mut tester = server.client("Tester").await;
     let session = tester.session;
-    let mut data = server.open(Role::Data, session, "Tester").await;
+    let mut data = server.open(Role::Data, session, "Tester", None).await;
     watcher
         .peers_where(Duration::from_secs(1), |p, _| p.len() == 2)
         .await;
@@ -817,8 +865,8 @@ async fn group_test_measures_concurrent_transfers() {
     let (up_start, up_end) = (down_end + d[2], down_end + d[2] + d[3]);
     let t0 = starts[0] + Duration::from_millis(3000);
     let ms = |n: u64| t0 + Duration::from_millis(n);
-    let mut da = server.open(Role::Data, a.session, "Alpha").await;
-    let mut db = server.open(Role::Data, b.session, "Bravo").await;
+    let mut da = server.open(Role::Data, a.session, "Alpha", None).await;
+    let mut db = server.open(Role::Data, b.session, "Bravo", None).await;
     let drop_c = async {
         sleep_until(ms(down_start + 500)).await;
         c.sink.close().await.unwrap();
@@ -914,11 +962,187 @@ async fn group_test_measures_concurrent_transfers() {
 }
 
 #[tokio::test]
+async fn two_way_group_measures_both_directions_at_once() {
+    let server = Server::start(true, true).await;
+    let mut a = server.client("Alpha").await;
+    let mut b = server.client("Bravo").await;
+    let mut c = server.client("Charlie").await;
+    let group = form(&mut a, &mut [&mut b, &mut c], Some(true)).await;
+    a.send(&ClientMsg::GroupStart {
+        direction_ms: None,
+        two_way: None,
+    })
+    .await;
+    let plan = b.started(group).await;
+    assert_eq!(
+        plan,
+        Profile::concurrent_for(GROUP_SECONDS * 1000).with_two_way()
+    );
+    // 1 s latency, 4 s down, 0.5 s pause, 4 s up, 0.5 s pause, then both from 10 s to 14 s.
+    let t0 = Instant::now() + Duration::from_millis(3000);
+    let (from, to) = (t0 + Duration::from_secs(10), t0 + Duration::from_secs(14));
+    sleep_until(from - Duration::from_millis(500)).await;
+    let mut ws = Vec::new();
+    for (session, name) in [
+        (a.session, "Alpha"),
+        (a.session, "Alpha"),
+        (b.session, "Bravo"),
+        (b.session, "Bravo"),
+    ] {
+        ws.push(server.open(Role::Data, session, name, None).await);
+    }
+    let [ad, au, bd, bu] = &mut ws[..] else {
+        unreachable!()
+    };
+    // Charlie leaves in the middle of the stage.
+    let leave = async {
+        sleep_until(from + Duration::from_secs(1)).await;
+        c.send(&ClientMsg::GroupLeave).await;
+    };
+    tokio::join!(
+        paced(ad, true, 500_000, from, to),
+        paced(au, false, 250_000, from, to),
+        paced(bd, true, 1_000_000, from, to),
+        paced(bu, false, 500_000, from, to),
+        leave,
+    );
+    let mut run = minimal_run("concurrent", 14_000, 0);
+    run.summary.two_way_latency_ms = Some(38.0);
+    for s in [a.session, b.session] {
+        post_run(&server, Some(s), &run).await;
+    }
+    let result = a.result(group).await;
+    let near = |v: Option<f64>, want: f64| {
+        assert!((v.unwrap() - want).abs() / want < 0.2, "{v:?} vs {want}");
+    };
+    let member = |name: &str| {
+        result
+            .members
+            .iter()
+            .find(|m| m.device_name == name)
+            .unwrap()
+    };
+    near(member("Alpha").two_way_download_bps, 40e6);
+    near(member("Alpha").two_way_upload_bps, 20e6);
+    near(member("Bravo").two_way_download_bps, 80e6);
+    near(member("Bravo").two_way_upload_bps, 40e6);
+    assert_eq!(member("Alpha").two_way_latency_ms, Some(38.0));
+    assert!(member("Charlie").incomplete);
+    near(result.aggregate_two_way_download_bps, 120e6);
+    near(result.aggregate_two_way_upload_bps, 60e6);
+    assert_eq!(
+        result.two_way,
+        Some(TwoWayRecord {
+            status: PhaseStatus::Done,
+            start_ms: 10_000,
+            end_ms: 14_000
+        })
+    );
+}
+
+#[tokio::test]
+async fn old_pages_are_told_to_reload() {
+    let server = Server::start(true, false).await;
+    let mut host = server.client("Host").await;
+    let mut old = server.old_client("Old Phone").await;
+    host.send(&ClientMsg::GroupCreate {
+        direction_ms: None,
+        two_way: Some(true),
+    })
+    .await;
+    let (group, _, _) = host.update(GroupState::Forming).await;
+    old.send(&ClientMsg::GroupJoin { group }).await;
+    assert_eq!(
+        old.error().await,
+        (
+            ErrorCode::Conflict,
+            "Reload this page to join the two-way test".to_string()
+        )
+    );
+    host.send(&ClientMsg::GroupLeave).await;
+    host.update(GroupState::Cancelled).await;
+
+    // Joined a one-way group; the organizer turns two-way on at the start.
+    let group = form(&mut host, &mut [&mut old], None).await;
+    host.send(&ClientMsg::GroupStart {
+        direction_ms: None,
+        two_way: Some(true),
+    })
+    .await;
+    assert_eq!(
+        host.error().await,
+        (
+            ErrorCode::Conflict,
+            "Reload the page on Old Phone first: it is too old for the two-way test".to_string()
+        )
+    );
+    // The group is still there and starts without two-way.
+    host.send(&ClientMsg::GroupStart {
+        direction_ms: None,
+        two_way: Some(false),
+    })
+    .await;
+    assert_eq!(
+        old.started(group).await,
+        Profile::concurrent_for(GROUP_SECONDS * 1000)
+    );
+}
+
+/// The invite and every update say whether the plan ends with the two-way stage.
+#[tokio::test]
+async fn two_way_is_announced_and_can_be_changed_at_the_start() {
+    let server = Server::start(true, false).await;
+    let mut host = server.client("Host").await;
+    let mut guest = server.client("Guest").await;
+    for (create, start, plan_has_it) in [
+        (Some(true), None, true),
+        (Some(true), Some(false), false),
+        (None, Some(true), true),
+    ] {
+        host.send(&ClientMsg::GroupCreate {
+            direction_ms: None,
+            two_way: create,
+        })
+        .await;
+        let (group, invited) = guest
+            .wait_for(Duration::from_secs(1), |m| match m {
+                ServerMsg::GroupInvite { group, two_way, .. } => Some((*group, *two_way)),
+                _ => None,
+            })
+            .await;
+        assert_eq!(invited, create);
+        guest.send(&ClientMsg::GroupJoin { group }).await;
+        let joined = guest
+            .wait_for(Duration::from_secs(1), |m| match m {
+                ServerMsg::GroupUpdate {
+                    group: g,
+                    members,
+                    two_way,
+                    ..
+                } if *g == group && members.len() == 2 => Some(*two_way),
+                _ => None,
+            })
+            .await;
+        assert_eq!(joined, create);
+        host.send(&ClientMsg::GroupStart {
+            direction_ms: None,
+            two_way: start,
+        })
+        .await;
+        assert_eq!(guest.started(group).await.has_two_way(), plan_has_it);
+        for c in [&mut host, &mut guest] {
+            c.send(&ClientMsg::GroupLeave).await;
+        }
+        guest.drain();
+    }
+}
+
+#[tokio::test]
 async fn posted_runs_get_server_side_overlap() {
     let server = Server::start(true, true).await;
     let (s1, s2) = (Uuid::new_v4(), Uuid::new_v4());
-    let mut d1 = server.open(Role::Data, s1, "One").await;
-    let mut d2 = server.open(Role::Data, s2, "Two").await;
+    let mut d1 = server.open(Role::Data, s1, "One", None).await;
+    let mut d2 = server.open(Role::Data, s2, "Two", None).await;
     let start = Instant::now();
     let end = start + Duration::from_millis(800);
     // Session 2 overlaps the second half of session 1's run.
