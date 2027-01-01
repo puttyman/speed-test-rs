@@ -11,7 +11,7 @@ rust-version = "1.94"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-leptos = { version = "0.8" }
+leptos = { version = "0.8.24" }
 leptos_meta = { version = "0.8" }
 leptos_router = { version = "0.8" }
 console_error_panic_hook = { version = "0.1", optional = true }
@@ -80,14 +80,14 @@ web-sys = { version = "0.3", features = [
     "Window",
 ] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = "1.0.158"
 send_wrapper = "0.6"
-uuid = { version = "1.28", features = ["serde"] }
+uuid = { version = "1.30", features = ["serde"] }
 
 # Server-only dependencies
 axum = { version = "0.8", features = ["ws"], optional = true }
-axum-server = { version = "0.8", features = ["tls-rustls-no-provider"], optional = true }
-async-trait = { version = "0.1.92", optional = true }
+axum-server = { version = "0.9", features = ["tls-rustls-no-provider"], optional = true }
+async-trait = { version = "0.1.96", optional = true }
 bytes = { version = "1.12", optional = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"], optional = true }
 form_urlencoded = { version = "1.2.2", optional = true }
@@ -95,17 +95,17 @@ rand = { version = "0.10", optional = true }
 clap = { version = "4.6", features = ["derive"], optional = true }
 directories = { version = "6", optional = true }
 gethostname = { version = "1.1", optional = true }
-if-addrs = { version = "0.15", optional = true }
+if-addrs = { version = "0.16", optional = true }
 leptos_axum = { version = "0.8", optional = true }
 mime_guess = { version = "2", optional = true }
 open = { version = "5.4", optional = true }
-qrcode = { version = "0.14", default-features = false, optional = true }
+qrcode = { version = "0.15", default-features = false, optional = true }
 rust-embed = { version = "8.13", features = ["interpolate-folder-path"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"], optional = true }
 socket2 = { version = "0.6", optional = true }
 # WebRTC packet-loss echo endpoint (SPEC §5.7). aws-lc-rs is str0m's default provider; dimpl
 # (str0m's DTLS) pulls aws-lc-rs in for certificate generation with every provider anyway.
-str0m = { version = "0.24.1", default-features = false, features = ["aws-lc-rs"], optional = true }
+str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"], optional = true }
 # Bundled SQLite (compiled in, no system libsqlite3). Runtime-checked queries only, so no
 # DATABASE_URL is needed at build time.
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "migrate", "macros"], optional = true }
@@ -116,7 +116,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = tr
 [build-dependencies]
 # Only used when `embed-assets` is on: pre-compress the site before embedding it.
 brotli = { version = "9", optional = true }
-flate2 = { version = "1.1", optional = true }
+flate2 = { version = "1.2", optional = true }
 
 [dev-dependencies]
 http-body-util = "0.1"

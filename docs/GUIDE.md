@@ -365,7 +365,7 @@ Requirements:
 
 - Rust stable (1.94 or newer). `rust-toolchain.toml` installs the toolchain and the
   `wasm32-unknown-unknown` target.
-- [`cargo-leptos`](https://github.com/leptos-rs/cargo-leptos) 0.3.11
+- [`cargo-leptos`](https://github.com/leptos-rs/cargo-leptos) 0.3.14
   (`cargo install cargo-leptos --locked`). It downloads `sass`, `wasm-bindgen` and `wasm-opt`
   itself.
 - Optional: [`just`](https://just.systems) for the recipes below, Node.js 22 for the

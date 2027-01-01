@@ -27,11 +27,11 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: short
-  CARGO_LEPTOS_VERSION: "0.3.11"
+  CARGO_LEPTOS_VERSION: "0.3.14"
   # Zig is the C compiler/linker for the static musl builds (cargo-zigbuild); it also builds
   # the bundled C code (SQLite, and aws-lc for str0m's DTLS). Versions verified together.
-  ZIG_VERSION: "0.17.0"
-  CARGO_ZIGBUILD_VERSION: "0.23.4"
+  ZIG_VERSION: "0.17.1"
+  CARGO_ZIGBUILD_VERSION: "0.25.1"
   LEPTOS_OUTPUT_NAME: speed-test-rs
 
 jobs:
@@ -156,7 +156,7 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+      - uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
         with:
           tool: cargo-zigbuild@${{ env.CARGO_ZIGBUILD_VERSION }}
       - name: Install cargo-leptos

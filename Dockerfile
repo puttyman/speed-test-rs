@@ -12,8 +12,8 @@
 # ---- Toolchain ---------------------------------------------------------------
 FROM rust:1-trixie AS chef
 
-ARG CARGO_LEPTOS_VERSION=0.3.11
-ARG CARGO_CHEF_VERSION=0.1.78
+ARG CARGO_LEPTOS_VERSION=0.3.14
+ARG CARGO_CHEF_VERSION=0.1.79
 ARG TARGETARCH
 
 # Use the image's toolchain rather than letting rust-toolchain.toml download "stable" again.

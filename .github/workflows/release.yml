@@ -42,11 +42,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  CARGO_LEPTOS_VERSION: "0.3.11"
+  CARGO_LEPTOS_VERSION: "0.3.14"
   # Zig is the C compiler/linker for the static musl builds (cargo-zigbuild); it also builds
   # the bundled C code (SQLite, and aws-lc for str0m's DTLS). Versions verified together.
-  ZIG_VERSION: "0.17.0"
-  CARGO_ZIGBUILD_VERSION: "0.23.4"
+  ZIG_VERSION: "0.17.1"
+  CARGO_ZIGBUILD_VERSION: "0.25.1"
   LEPTOS_OUTPUT_NAME: speed-test-rs
 
 jobs:
@@ -227,7 +227,7 @@ jobs:
           version: ${{ env.ZIG_VERSION }}
       - name: Install cargo-zigbuild
         if: matrix.zigbuild
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
         with:
           tool: cargo-zigbuild@${{ env.CARGO_ZIGBUILD_VERSION }}
       - name: Download site
@@ -348,7 +348,7 @@ jobs:
         if: env.DOCKERHUB_USERNAME != ''
         # Needs a token with Read, Write, Delete scope; a failure here doesn't fail the release.
         continue-on-error: true
-        uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
+        uses: peter-evans/dockerhub-description@19aa72802ae6730a0c3106ae5a7927a91d2177d4 # v5.0.1
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -375,7 +375,7 @@ jobs:
         run: |
           sha256sum -- *.tar.gz *.zip > SHA256SUMS
           cat SHA256SUMS
-      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           generate_release_notes: true
           # Creates the tag on the released commit, unless a pushed tag started the run.
