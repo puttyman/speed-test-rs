@@ -38,8 +38,9 @@ export async function hydrated(page: Page) {
 export async function setup(
   page: Page,
   opts: { label?: string; name?: string; transport?: string; profile?: string } = {},
+  base = BASE,
 ) {
-  await page.goto(`${BASE}/`);
+  await page.goto(`${base}/`);
   // Let the first load finish before reloading, so the WASM download isn't aborted.
   await hydrated(page);
   await page.evaluate((o) => {
@@ -51,6 +52,26 @@ export async function setup(
   await page.reload();
   await hydrated(page);
   if (opts.label) await expect(page.locator(".label-text")).toHaveText(opts.label);
+}
+
+/** Opens the test page for a two-way run of 2.5 s per stage. */
+export async function setupTwoWay(page: Page, label: string, transport = "websocket", base = BASE) {
+  await setup(page, { label, transport }, base);
+  await page.evaluate(() => {
+    localStorage.setItem("speedtest.test_length", "timed");
+    localStorage.setItem("speedtest.two_way", "1");
+  });
+  await page.goto(`${base}/?timed_ms=2500`);
+  await hydrated(page);
+}
+
+/** Waits until the run on the page is saved, and returns the newest run with `label`. */
+export async function fetchRun(page: Page, label: string) {
+  await expect(page.locator(".save-notice .saved")).toBeVisible({ timeout: 10_000 });
+  const res = await page.request.get(`${BASE}/api/runs?label=${encodeURIComponent(label)}&limit=5`);
+  const body = await res.json();
+  expect(body.runs.length).toBeGreaterThan(0);
+  return await (await page.request.get(`${BASE}/api/runs/${body.runs[0].id}`)).json();
 }
 
 /**

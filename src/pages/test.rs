@@ -542,6 +542,7 @@ impl TestController {
                 Direction::Download => this.down_loaded.update(|v| v.push(ms)),
                 Direction::Upload => this.up_loaded.update(|v| v.push(ms)),
             },
+            EngineEvent::TwoWay { .. } => {}
             EngineEvent::PacketLoss(counts) => {
                 this.loss_counts.set(Some(counts));
                 this.packet_loss.set(counts.ratio());

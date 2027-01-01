@@ -25,6 +25,7 @@ pub mod keys {
     pub const HIDE_ME: &str = "speedtest.hide_me";
     pub const TEST_LENGTH: &str = "speedtest.test_length";
     pub const TIMED_MS: &str = "speedtest.timed_ms";
+    pub const TWO_WAY: &str = "speedtest.two_way";
 }
 
 /// Color theme preference.
@@ -159,6 +160,8 @@ pub struct UiState {
     /// Download (and upload) time of a timed test, one of
     /// [`TIMED_STOPS_MS`](crate::components::length_slider::TIMED_STOPS_MS).
     pub timed_ms: RwSignal<u32>,
+    /// "Two-way speed test": end each test with a stage that downloads and uploads at once.
+    pub two_way: RwSignal<bool>,
     /// Test-only `?timed_ms=` override of `timed_ms` (not persisted, may be
     /// shorter than the slider's minimum).
     pub timed_override: RwSignal<Option<u32>>,
@@ -183,6 +186,7 @@ impl UiState {
             hide_me: RwSignal::new(false),
             test_length: RwSignal::new("auto".into()),
             timed_ms: RwSignal::new(Profile::TIMED_DEFAULT_MS),
+            two_way: RwSignal::new(false),
             timed_override: RwSignal::new(None),
         }
     }
@@ -201,13 +205,18 @@ impl UiState {
 
     /// The profile a solo run uses with the current settings (tracked).
     pub fn test_profile(&self) -> Profile {
-        if self.is_timed() {
+        let p = if self.is_timed() {
             match self.timed_override.get() {
                 Some(ms) => Profile::timed_unclamped(ms),
                 None => Profile::timed(self.timed_ms.get()),
             }
         } else {
             Profile::by_name(&self.profile.get()).unwrap_or_default()
+        };
+        if self.two_way.get() {
+            p.with_two_way()
+        } else {
+            p
         }
     }
 
@@ -287,6 +296,12 @@ pub fn provide_ui_state() -> UiState {
         }
     });
     Effect::new(move |_| {
+        let on = ui.two_way.get();
+        if ui.loaded.get() {
+            storage_set(keys::TWO_WAY, if on { "1" } else { "0" });
+        }
+    });
+    Effect::new(move |_| {
         let (t, p, s) = (ui.transport.get(), ui.profile.get(), ui.streams.get());
         if ui.loaded.get() {
             storage_set(keys::TRANSPORT, &t);
@@ -343,6 +358,9 @@ fn load(ui: UiState) {
     }
     if storage_get(keys::HIDE_ME).as_deref() == Some("1") {
         ui.hide_me.set(true);
+    }
+    if storage_get(keys::TWO_WAY).as_deref() == Some("1") {
+        ui.two_way.set(true);
     }
     browser::init(ui);
 }

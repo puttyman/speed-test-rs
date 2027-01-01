@@ -187,12 +187,12 @@ impl PresenceHandle {
         self.0.send(&ClientMsg::SetHidden { hidden })
     }
 
-    /// "Test together": creates a group with this device as host.
-    /// Creates a group of `direction_ms` each way (`None` = the server default).
-    pub fn create_group(&self, direction_ms: Option<u32>) -> bool {
+    /// "Test together": creates a group with this device as host, `direction_ms` each way
+    /// (`None` = the server default), and with `two_way` both ways at once at the end.
+    pub fn create_group(&self, direction_ms: Option<u32>, two_way: bool) -> bool {
         self.0.send(&ClientMsg::GroupCreate {
             direction_ms,
-            two_way: None,
+            two_way: two_way.then_some(true),
         })
     }
 
@@ -205,11 +205,11 @@ impl PresenceHandle {
     }
 
     /// Host only: starts the group test (the server answers with `GroupStart`).
-    /// `direction_ms` replaces the group's length when given.
-    pub fn start_group(&self, direction_ms: Option<u32>) -> bool {
+    /// `direction_ms` and `two_way` replace the group's choices when given.
+    pub fn start_group(&self, direction_ms: Option<u32>, two_way: Option<bool>) -> bool {
         self.0.send(&ClientMsg::GroupStart {
             direction_ms,
-            two_way: None,
+            two_way,
         })
     }
 

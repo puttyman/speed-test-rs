@@ -3,6 +3,9 @@
 
 use std::collections::VecDeque;
 
+use crate::model::result::TWO_WAY_HTTP_STREAMS;
+use crate::model::stats;
+
 /// Size of the binary frames the client sends (SPEC §5.5).
 pub const CHUNK_BYTES: usize = 64 * 1024;
 
@@ -149,6 +152,37 @@ pub const TIMED_GROW_BELOW_MS: f64 = 250.0;
 /// Smallest request size of a timed transfer.
 pub const TIMED_MIN_BYTES: u64 = 64 * 1024;
 
+/// How long the first request of each direction of a two-way stage should take at the speed
+/// this direction just had alone.
+const TWO_WAY_FIRST_REQUEST_S: f64 = 0.25;
+
+/// First request size of a timed transfer whose speed isn't known yet.
+pub const TIMED_FIRST_BYTES: u64 = 1_000_000;
+
+/// First request size of a two-way stage, from the one-way speed (`None` = unknown). On a
+/// slow link a fixed size could take longer than the whole stage.
+pub fn first_two_way_bytes(one_way_bps: Option<f64>, cap: u64) -> u64 {
+    let bytes = match one_way_bps.filter(|b| b.is_finite() && *b > 0.0) {
+        Some(bps) => (bps / 8.0 * TWO_WAY_FIRST_REQUEST_S) as u64,
+        None => TIMED_FIRST_BYTES,
+    };
+    bytes.clamp(TIMED_MIN_BYTES.min(cap), cap.max(1))
+}
+
+/// The round trip to take off an upload's time in a two-way stage. The server's reply waits
+/// behind the download there, so the median round trip during the stage is used; without one,
+/// the lowest idle round trip.
+pub fn stage_rtt(stage: &[f64], idle: &[f64]) -> Option<f64> {
+    stats::median(stage).or_else(|| idle.iter().copied().reduce(f64::min))
+}
+
+/// Streams per direction of a two-way stage: as many as the one-way transfers used, over
+/// HTTP at most [`TWO_WAY_HTTP_STREAMS`].
+pub fn two_way_streams(one_way: u8, http: bool) -> u8 {
+    let max = if http { TWO_WAY_HTTP_STREAMS } else { u8::MAX };
+    one_way.clamp(1, max)
+}
+
 /// Size of the next request of a timed transfer: double while requests take
 /// less than [`TIMED_GROW_BELOW_MS`], but never more than the last request's
 /// rate can move in the time left (with a [`TIMED_MIN_BYTES`] floor).
@@ -288,5 +322,26 @@ mod tests {
         assert_eq!(upload_duration_ms(5.0, Some(50.0), 1, None), 50.0);
         // Missing server time falls back to the client.
         assert_eq!(upload_duration_ms(0.0, Some(50.0), 1, Some(3.0)), 47.0);
+    }
+
+    #[test]
+    fn first_two_way_request_takes_a_quarter_second() {
+        let cap = 1_000_000_000;
+        assert_eq!(first_two_way_bytes(Some(600e6), cap), 18_750_000);
+        assert_eq!(first_two_way_bytes(Some(1e6), cap), TIMED_MIN_BYTES);
+        assert_eq!(first_two_way_bytes(Some(40e9), cap), cap);
+        assert_eq!(first_two_way_bytes(None, cap), 1_000_000);
+    }
+
+    #[test]
+    fn stage_round_trip_and_streams() {
+        // The median of the stage, else the lowest idle one.
+        assert_eq!(stage_rtt(&[38.0, 40.0, 36.0], &[2.0, 1.5]), Some(38.0));
+        assert_eq!(stage_rtt(&[], &[2.0, 1.5]), Some(1.5));
+        assert_eq!(stage_rtt(&[], &[]), None);
+        assert_eq!(
+            [(8, false), (4, true), (1, true)].map(|(s, h)| two_way_streams(s, h)),
+            [8, 2, 1]
+        );
     }
 }

@@ -259,7 +259,7 @@ impl PresenceCtx {
         self.group_length.set(None);
         #[cfg(feature = "hydrate")]
         if let Some(h) = self.handle()
-            && !h.create_group(direction_ms)
+            && !h.create_group(direction_ms, false)
         {
             self.notice.set(Some("Not connected to the server".into()));
         }
@@ -283,7 +283,7 @@ impl PresenceCtx {
     pub fn start_group(&self) {
         #[cfg(feature = "hydrate")]
         if let Some(h) = self.handle() {
-            h.start_group(self.group_length.get_untracked());
+            h.start_group(self.group_length.get_untracked(), None);
         }
     }
 

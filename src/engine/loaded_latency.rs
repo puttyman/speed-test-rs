@@ -11,15 +11,13 @@ use crate::model::profile::Direction;
 use crate::model::result::Measurements;
 
 /// Every `throttle_ms`, while a request is running (`request_start` is not
-/// NaN), sends one probe and records its RTT with the request's elapsed time
-/// at send. Returns when the probe channel fails.
+/// NaN), sends one probe and passes its RTT and the request's elapsed time
+/// at send to `record`. Returns when the probe channel fails.
 pub async fn probe_loop(
     link: &Link,
-    direction: Direction,
     throttle_ms: u32,
     request_start: &Cell<f64>,
-    measurements: &RefCell<Measurements>,
-    emit: &dyn Fn(EngineEvent),
+    record: &dyn Fn(f64, f64),
 ) {
     loop {
         sleep(throttle_ms).await;
@@ -29,12 +27,7 @@ pub async fn probe_loop(
         }
         let elapsed = now() - started;
         match link.ping().await {
-            Ok(ms) => {
-                measurements
-                    .borrow_mut()
-                    .push_loaded_latency(direction, ms, elapsed);
-                emit(EngineEvent::LoadedLatency { direction, ms });
-            }
+            Ok(ms) => record(ms, elapsed),
             Err(_) => return,
         }
     }

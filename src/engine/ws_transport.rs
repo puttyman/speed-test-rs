@@ -1,8 +1,13 @@
 //! WebSocket transport (SPEC §5.4, §5.5): ping/pong latency on the probe
 //! socket, downloads timed on the client, uploads timed by the server, and
 //! parallel streams over several data sockets.
+//!
+//! A transfer uses the first data sockets, one per stream. For the two-way stage
+//! [`WsTransport::prepare_two_way`] gives each direction its own set, because a socket
+//! carries one transfer at a time.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use futures::future::{join_all, try_join_all};
 use uuid::Uuid;
@@ -16,9 +21,20 @@ use crate::model::protocol::{ClientMsg, Limits, PROTOCOL_VERSION, Role, ServerMs
 const CONNECT_TIMEOUT_MS: u32 = 5000;
 const PING_TIMEOUT_MS: u32 = 10_000;
 
+/// The data sockets of each direction of a two-way stage.
+struct TwoWaySockets {
+    download: Vec<Rc<Socket>>,
+    upload: Vec<Rc<Socket>>,
+}
+
 pub struct WsTransport {
+    origin: String,
+    session: Uuid,
+    auth: Option<String>,
     probe: Socket,
-    data: Vec<Socket>,
+    /// Every data socket of the run. Closed ones stay, so the byte counters never go back.
+    data: RefCell<Vec<Rc<Socket>>>,
+    two_way: RefCell<Option<TwoWaySockets>>,
     upload: UploadBuffer,
     next_id: Cell<u32>,
     next_seq: Cell<u32>,
@@ -66,8 +82,12 @@ impl WsTransport {
         );
         let (probe, data) = futures::future::try_join(probe, data).await?;
         Ok(Self {
+            origin: origin.to_string(),
+            session,
+            auth,
             probe,
-            data,
+            data: RefCell::new(data.into_iter().map(Rc::new).collect()),
+            two_way: RefCell::new(None),
             upload,
             next_id: Cell::new(1),
             next_seq: Cell::new(1),
@@ -78,9 +98,57 @@ impl WsTransport {
         self.probe.welcome.limits
     }
 
-    /// Number of open data sockets.
-    pub fn max_streams(&self) -> u8 {
-        self.data.len() as u8
+    /// Gives each direction its own `streams` data sockets for the transfers that follow.
+    /// Sockets that are still open are used again and the missing ones are opened now: the
+    /// server closes a socket that receives nothing for 30 s, so they can't be opened when
+    /// the run starts. Does nothing once it has worked.
+    pub async fn prepare_two_way(&self, streams: u8) -> Result<()> {
+        if self.two_way.borrow().is_some() {
+            return Ok(());
+        }
+        let streams = usize::from(streams.max(1));
+        let mut open_now: Vec<Rc<Socket>> = self
+            .data
+            .borrow()
+            .iter()
+            .filter(|s| !s.is_closed())
+            .cloned()
+            .collect();
+        let missing = (2 * streams).saturating_sub(open_now.len());
+        let opened = try_join_all((0..missing).map(|_| {
+            open(
+                &self.origin,
+                "/ws/data",
+                self.session,
+                Role::Data,
+                self.auth.clone(),
+                None,
+            )
+        }))
+        .await?;
+        let opened: Vec<Rc<Socket>> = opened.into_iter().map(Rc::new).collect();
+        self.data.borrow_mut().extend(opened.iter().cloned());
+        open_now.extend(opened);
+        let upload = open_now[streams..2 * streams].to_vec();
+        open_now.truncate(streams);
+        *self.two_way.borrow_mut() = Some(TwoWaySockets {
+            download: open_now,
+            upload,
+        });
+        Ok(())
+    }
+
+    /// The sockets a transfer of `bytes` over `streams` streams uses, with their shares.
+    fn split(&self, download: bool, bytes: u64, streams: u8) -> (Vec<Rc<Socket>>, Vec<u64>) {
+        let data = self.data.borrow();
+        let two_way = self.two_way.borrow();
+        let set = match two_way.as_ref() {
+            Some(t) if download => &t.download,
+            Some(t) => &t.upload,
+            None => &*data,
+        };
+        let parts = split_bytes(bytes, streams.min(set.len() as u8));
+        (set[..parts.len()].to_vec(), parts)
     }
 
     fn id(&self) -> u32 {
@@ -113,11 +181,11 @@ impl WsTransport {
 
     /// Cumulative progress counter for the live meter.
     pub fn progress(&self, download: bool) -> u64 {
+        let data = self.data.borrow();
         if download {
-            self.data.iter().map(Socket::rx_bytes).sum()
+            data.iter().map(|s| s.rx_bytes()).sum()
         } else {
-            self.data
-                .iter()
+            data.iter()
                 .map(|s| s.tx_bytes().saturating_sub(u64::from(s.buffered_amount())))
                 .sum()
         }
@@ -126,8 +194,7 @@ impl WsTransport {
     /// Downloads `bytes` split over `streams` sockets. Duration: first byte
     /// on any socket → last byte on all sockets, timed on the client.
     pub async fn download(&self, bytes: u64, streams: u8) -> Result<Sample> {
-        let parts = split_bytes(bytes, streams.min(self.max_streams()));
-        let sockets = &self.data[..parts.len()];
+        let (sockets, parts) = self.split(true, bytes, streams);
         let mut ids = Vec::with_capacity(parts.len());
         let mut start_rx = Vec::with_capacity(parts.len());
         for (s, &n) in sockets.iter().zip(&parts) {
@@ -182,8 +249,7 @@ impl WsTransport {
     /// `bufferedAmount`. Duration: the server-measured time (the longest
     /// stream when parallel).
     pub async fn upload(&self, bytes: u64, streams: u8) -> Result<Sample> {
-        let parts = split_bytes(bytes, streams.min(self.max_streams()));
-        let sockets = &self.data[..parts.len()];
+        let (sockets, parts) = self.split(false, bytes, streams);
         let mut ids = Vec::with_capacity(parts.len());
         for (s, &n) in sockets.iter().zip(&parts) {
             let id = self.id();

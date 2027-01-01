@@ -19,7 +19,12 @@
 //!   whole step, their elapsed time counted from the step's start (not from
 //!   each short request), so `loaded_request_min_ms` only drops the first
 //!   250 ms of the step.
-//! - `Pause`: waits until the step's scheduled end.
+//! - `Pause`: waits until the step's scheduled end. Before a `TimedTwoWay` it also opens
+//!   the connections of that stage, so the stage starts on the shared schedule.
+//! - `TimedTwoWay`: the loop of `TimedDownload` and the one of `TimedUpload` at the same
+//!   time, on separate connections. Its samples go into their own bucket
+//!   ([`TwoWayMeasurements`]), never into the ordinary ones. It ends at most
+//!   [`TWO_WAY_GRACE_MS`] late, and its failure never fails the run.
 //!
 //! Timed steps are exempt from the overall time cap (`Config::max_test_ms`):
 //! they end on their schedule, so a 5 min timed test runs in full. Each timed
@@ -30,13 +35,16 @@ use std::future::Future;
 use std::pin::pin;
 use std::rc::Rc;
 
-use futures::future::{Either, join, pending, select};
+use futures::future::{Either, join, join3, pending, select, try_join};
 use uuid::Uuid;
 
 use super::http_transport::HttpTransport;
 use super::js::{AbortFlag, EngineError, Result, location_origin, now, sleep, window};
 use super::loaded_latency::{live_loop, probe_loop};
-use super::util::{next_timed_size, upload_duration_ms};
+use super::util::{
+    TIMED_FIRST_BYTES, first_two_way_bytes, next_timed_size, stage_rtt, two_way_streams,
+    upload_duration_ms,
+};
 use super::ws_transport::{WsTransport, open};
 use super::{
     EngineEvent, EngineOptions, PacketLossContext, PacketLossParams, Sample, UploadBuffer,
@@ -44,15 +52,16 @@ use super::{
 use crate::model::profile::{Config, Direction, PhaseStatus, RampState, Step};
 use crate::model::protocol::{ClientMsg, Limits, Phase, Role};
 use crate::model::result::{
-    BandwidthPoint, ClientInfo, Measurements, RunResult, Transport, summarize,
+    BandwidthPoint, ClientInfo, LoadedLatencySample, Measurements, RunResult, Transport,
+    TwoWayMeasurements, TwoWayRecord, TwoWaySample, summarize,
 };
 
 /// Gap between probes of a timed latency step.
 const TIMED_LATENCY_GAP_MS: u32 = 50;
 /// No new request of a timed transfer starts this close to the step's end.
 const TIMED_MIN_REMAINING_MS: f64 = 30.0;
-/// First request size of a timed transfer.
-const TIMED_FIRST_BYTES: u64 = 1_000_000;
+/// Longest time a two-way stage may run past its schedule.
+const TWO_WAY_GRACE_MS: f64 = 3000.0;
 
 /// The measurement link of a run.
 pub enum Link {
@@ -82,6 +91,15 @@ impl Link {
         match self {
             Link::Ws(t) => t.progress(down),
             Link::Http(t) => t.progress(down),
+        }
+    }
+
+    /// Opens what a two-way stage with `streams` streams per direction needs. Over HTTP the
+    /// browser opens connections by itself.
+    async fn prepare_two_way(&self, streams: u8) -> Result<()> {
+        match self {
+            Link::Ws(t) => t.prepare_two_way(streams).await,
+            Link::Http(_) => Ok(()),
         }
     }
 
@@ -130,6 +148,16 @@ struct Run<'a> {
     origin: String,
     /// Scheduled end of the previous timed step (`None` after a sized step).
     timed_clock: Cell<Option<f64>>,
+    /// Most parallel streams the one-way transfers of this run used.
+    streams_used: Cell<u8>,
+}
+
+/// One finished request of a two-way stage.
+struct TwoWayRequest {
+    /// Since the start of the stage.
+    start_ms: f64,
+    bytes: u64,
+    sample: Sample,
 }
 
 async fn run_inner(
@@ -207,6 +235,7 @@ async fn run_inner(
         request_start: Cell::new(f64::NAN),
         origin,
         timed_clock: Cell::new(timed_clock),
+        streams_used: Cell::new(1),
     };
     let mut ramp = RampState::new(&opts.profile, config);
     while let Some((index, step)) = ramp.next_step(now() - t0) {
@@ -220,7 +249,8 @@ async fn run_inner(
             phase: Some(step.phase()),
             label: opts.label.clone(),
         });
-        let status = match run.step(&step, &mut ramp, &control).await {
+        let next = ramp.steps().get(index + 1).cloned();
+        let status = match run.step(&step, next.as_ref(), &mut ramp, &control).await {
             Ok(s) => s,
             Err(e) => {
                 ramp.complete_step(index, PhaseStatus::Failed);
@@ -283,6 +313,7 @@ impl Run<'_> {
     async fn step(
         &self,
         step: &Step,
+        next: Option<&Step>,
         ramp: &mut RampState,
         control: &Rc<super::socket::Socket>,
     ) -> Result<PhaseStatus> {
@@ -363,13 +394,21 @@ impl Run<'_> {
             }
             Step::Pause { duration_ms } => {
                 let end = self.timed_window(duration_ms).await;
-                let left = end - now();
-                if left > 0.0 {
-                    sleep(left.ceil() as u32).await;
+                let wait = async {
+                    let left = end - now();
+                    if left > 0.0 {
+                        sleep(left.ceil() as u32).await;
+                    }
+                };
+                if matches!(next, Some(Step::TimedTwoWay { .. })) {
+                    // If this fails, the stage tries again and reports it.
+                    let _ = join(wait, self.prepare_two_way()).await;
+                } else {
+                    wait.await;
                 }
                 Ok(PhaseStatus::Done)
             }
-            Step::TimedTwoWay { .. } => Ok(PhaseStatus::Skipped),
+            Step::TimedTwoWay { duration_ms } => Ok(self.two_way(duration_ms).await),
         }
     }
 
@@ -423,22 +462,9 @@ impl Run<'_> {
         bypass: bool,
     ) -> Result<Sample> {
         let mut sample = self.link.transfer(dir, bytes, streams).await?;
-        if dir == Direction::Upload {
-            // Never shorter than the client saw (minus round trips at the lowest idle RTT).
-            let rtt = self
-                .measurements
-                .borrow()
-                .latency
-                .iter()
-                .copied()
-                .reduce(f64::min);
-            sample.duration_ms = upload_duration_ms(
-                sample.duration_ms,
-                sample.client_ms,
-                sample.round_trips,
-                rtt,
-            );
-        }
+        // Round trips at the lowest idle RTT.
+        sample.duration_ms =
+            request_ms(&sample, stage_rtt(&[], &self.measurements.borrow().latency));
         let point = BandwidthPoint::new(bytes, sample.duration_ms, sample.server_ms);
         self.measurements
             .borrow_mut()
@@ -452,25 +478,36 @@ impl Run<'_> {
 
     /// Runs `main` with the live meter and loaded-latency probes alongside.
     async fn with_side_tasks<T>(&self, dir: Direction, main: impl Future<Output = T>) -> T {
+        let record = |ms: f64, elapsed: f64| {
+            self.measurements
+                .borrow_mut()
+                .push_loaded_latency(dir, ms, elapsed);
+            (self.emit)(EngineEvent::LoadedLatency { direction: dir, ms });
+        };
         let side = async {
-            join(
-                live_loop(&self.link, dir, self.t0, &self.measurements, self.emit),
-                probe_loop(
-                    &self.link,
-                    dir,
-                    self.config().loaded_latency_throttle_ms.max(1),
-                    &self.request_start,
-                    &self.measurements,
-                    self.emit,
-                ),
-            )
-            .await;
+            join(self.live(dir), self.probes(&record)).await;
             pending::<()>().await;
         };
         match select(pin!(main), pin!(side)).await {
             Either::Left((r, _)) => r,
             Either::Right(_) => unreachable!("side tasks never finish"),
         }
+    }
+
+    /// The live meter of `dir`; never finishes.
+    async fn live(&self, dir: Direction) {
+        live_loop(&self.link, dir, self.t0, &self.measurements, self.emit).await;
+    }
+
+    /// Latency probes while a transfer runs; finishes only when the probe channel fails.
+    async fn probes(&self, record: &dyn Fn(f64, f64)) {
+        probe_loop(
+            &self.link,
+            self.config().loaded_latency_throttle_ms.max(1),
+            &self.request_start,
+            record,
+        )
+        .await;
     }
 
     async fn transfer_step(&self, step: &Step, ramp: &mut RampState) -> Result<PhaseStatus> {
@@ -481,6 +518,7 @@ impl Run<'_> {
         if bytes.div_ceil(u64::from(streams)) > self.limits.max_bytes_per_request {
             return Ok(PhaseStatus::Skipped);
         }
+        self.used_streams(streams);
         let bypass = step.bypass_min_duration();
         let count = step.count();
         let main = async {
@@ -510,7 +548,8 @@ impl Run<'_> {
             return Ok(PhaseStatus::Skipped);
         };
         let streams = self.streams(step);
-        let cap = (self.limits.max_bytes_per_request * u64::from(streams)).min(1_000_000_000);
+        self.used_streams(streams);
+        let cap = self.timed_cap(streams);
         let main = async {
             // Loaded latency counts from the start of the step.
             self.request_start.set(now());
@@ -532,6 +571,164 @@ impl Run<'_> {
             result
         };
         self.with_side_tasks(dir, main).await
+    }
+
+    /// Largest request of a timed transfer over `streams` streams.
+    fn timed_cap(&self, streams: u8) -> u64 {
+        (self.limits.max_bytes_per_request * u64::from(streams)).min(1_000_000_000)
+    }
+
+    fn used_streams(&self, streams: u8) {
+        self.streams_used.set(self.streams_used.get().max(streams));
+    }
+
+    /// Streams per direction of this run's two-way stage.
+    fn two_way_streams(&self) -> u8 {
+        two_way_streams(self.streams_used.get(), matches!(self.link, Link::Http(_)))
+    }
+
+    async fn prepare_two_way(&self) -> Result<()> {
+        self.link.prepare_two_way(self.two_way_streams()).await
+    }
+
+    /// Downloads and uploads at the same time for `duration_ms` (see the module docs).
+    async fn two_way(&self, duration_ms: u32) -> PhaseStatus {
+        let prepared = self.prepare_two_way().await;
+        let end = self.timed_window(duration_ms).await;
+        let begin = end - f64::from(duration_ms);
+        let (down, up) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        let latency = RefCell::new(Vec::new());
+        let outcome = match prepared {
+            Ok(()) => {
+                self.request_start.set(now());
+                let main = try_join(
+                    self.two_way_loop(Direction::Download, begin, end, &down),
+                    self.two_way_loop(Direction::Upload, begin, end, &up),
+                );
+                let record = |rtt_ms: f64, transfer_elapsed_ms: f64| {
+                    latency.borrow_mut().push(LoadedLatencySample {
+                        rtt_ms,
+                        transfer_elapsed_ms,
+                    });
+                };
+                let side = async {
+                    join3(
+                        self.live(Direction::Download),
+                        self.live(Direction::Upload),
+                        self.probes(&record),
+                    )
+                    .await;
+                    // The probe channel failed: the stage goes on without it.
+                    pending::<()>().await
+                };
+                // Whichever comes first: both directions are done, or time is up. What had
+                // finished by then is in the lists.
+                let cut_off = async {
+                    sleep((end + TWO_WAY_GRACE_MS - now()).max(0.0).ceil() as u32).await;
+                };
+                let (main, side, cut_off) = (pin!(main), pin!(side), pin!(cut_off));
+                let r = match select(select(main, side), cut_off).await {
+                    Either::Left((Either::Left((r, _)), _)) => r.map(|_| ()),
+                    Either::Left((Either::Right(_), _)) | Either::Right(_) => Ok(()),
+                };
+                self.request_start.set(f64::NAN);
+                r
+            }
+            Err(e) => Err(e),
+        };
+        let (down, up, latency) = (down.into_inner(), up.into_inner(), latency.into_inner());
+        let status = if outcome.is_err() || (down.is_empty() && up.is_empty()) {
+            PhaseStatus::Failed
+        } else {
+            PhaseStatus::Done
+        };
+        let mut m = self.measurements.borrow_mut();
+        let rtts: Vec<f64> = latency.iter().map(|s| s.rtt_ms).collect();
+        let rtt = stage_rtt(&rtts, &m.latency);
+        let points = |requests: Vec<TwoWayRequest>| {
+            requests
+                .into_iter()
+                .map(|r| TwoWaySample {
+                    start_ms: r.start_ms,
+                    point: BandwidthPoint::new(
+                        r.bytes,
+                        request_ms(&r.sample, rtt),
+                        r.sample.server_ms,
+                    ),
+                })
+                .collect()
+        };
+        let ms = |t: f64| (t - self.t0).round().max(0.0) as u32;
+        m.two_way = Some(TwoWayMeasurements {
+            record: TwoWayRecord {
+                status,
+                start_ms: ms(begin),
+                end_ms: ms(now()),
+            },
+            duration_ms,
+            download: points(down),
+            upload: points(up),
+            latency,
+        });
+        let s = summarize(&m, self.config());
+        drop(m);
+        (self.emit)(EngineEvent::TwoWay {
+            download_bps: s.two_way_download_bps,
+            upload_bps: s.two_way_upload_bps,
+            latency_ms: s.two_way_latency_ms,
+        });
+        status
+    }
+
+    /// One direction of a two-way stage: back-to-back requests until `end`, like
+    /// [`timed_transfer`](Self::timed_transfer). Finished requests go to `out` right away,
+    /// so a cut-off keeps them. When it ends, latency probes stop counting: from then on
+    /// only one direction is busy.
+    async fn two_way_loop(
+        &self,
+        dir: Direction,
+        begin: f64,
+        end: f64,
+        out: &RefCell<Vec<TwoWayRequest>>,
+    ) -> Result<()> {
+        let streams = self.two_way_streams();
+        let cap = self.timed_cap(streams);
+        let (one_way_bps, idle_rtt) = {
+            let m = self.measurements.borrow();
+            let s = summarize(&m, self.config());
+            let bps = match dir {
+                Direction::Download => s.download_bps,
+                Direction::Upload => s.upload_bps,
+            };
+            (bps, stage_rtt(&[], &m.latency))
+        };
+        let mut size = first_two_way_bytes(one_way_bps, cap);
+        while end - now() >= TIMED_MIN_REMAINING_MS {
+            let start = now();
+            let sample = self.link.transfer(dir, size, streams).await?;
+            out.borrow_mut().push(TwoWayRequest {
+                start_ms: start - begin,
+                bytes: size,
+                sample,
+            });
+            size = next_timed_size(size, request_ms(&sample, idle_rtt), end - now(), cap);
+        }
+        self.request_start.set(f64::NAN);
+        Ok(())
+    }
+}
+
+/// How long a request took. An upload is never shorter than the client saw, minus its round
+/// trips of `rtt`.
+fn request_ms(sample: &Sample, rtt: Option<f64>) -> f64 {
+    match sample.client_ms {
+        Some(_) => upload_duration_ms(
+            sample.duration_ms,
+            sample.client_ms,
+            sample.round_trips,
+            rtt,
+        ),
+        None => sample.duration_ms,
     }
 }
 
