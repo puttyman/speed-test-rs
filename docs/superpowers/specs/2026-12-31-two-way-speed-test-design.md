@@ -122,6 +122,7 @@ A **Two-way** card, on the test page and on the saved run's page:
  Upload, alone → two-way      520 → 210 Mbps
  Delay, idle → two-way          2 → 38 ms
  On Wi-Fi, both directions share the same air, so lower speeds here are normal.
+ These speeds are averages, so they can be a little below the results above.
 ```
 
 The headline follows fixed rules **(my call)**:
@@ -221,6 +222,9 @@ The owner chose this from a mockup (example numbers):
   percentile of the requests, like the ordinary speed. Measured on links with a known speed, it
   read 16–40% too high, and up to 5 times on a slow link: both directions together "moved" 370
   Mbps on a 300 Mbps link. The average is within 3% of what really passed.)*
+- The speeds "alone" in the card and on the graph are averages too, so like is compared with
+  like. They can be a little below the Download and Upload results, which are the 90th
+  percentile.
 - **When "alone" and "two-way" can't be compared (my call).** Quick only sends small requests,
   so its one-way speed can read too low on a fast link. HTTP mode with more than 2 streams uses
   fewer streams in the two-way stage. In both cases the app shows the two-way speeds without a

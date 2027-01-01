@@ -349,12 +349,17 @@ impl WsTransport {
     }
 
     /// Uploads on all sockets of a two-way stage until it is dropped, without a pause: each
-    /// socket sends one request after the other and doesn't wait for the replies. At most
-    /// `share` bytes wait in each socket. `arrived` gets the size of every request the server
-    /// has confirmed.
-    pub async fn upload_nonstop(&self, share: u64, arrived: &dyn Fn(u64)) -> Result<()> {
+    /// socket sends one request of at most `max_request` bytes after the other and doesn't
+    /// wait for the replies. At most `share` bytes wait in each socket. `arrived` gets the
+    /// size of every request the server has confirmed.
+    pub async fn upload_nonstop(
+        &self,
+        share: u64,
+        max_request: u64,
+        arrived: &dyn Fn(u64),
+    ) -> Result<()> {
         let sockets = self.two_way_sockets(|t| &t.upload)?;
-        let bytes = (share / 4).max(1);
+        let bytes = (share / 4).min(max_request).max(1);
         let each = sockets.iter().map(|s| async move {
             let send = async {
                 let (mut offset, mut since_pause) = (0, 0);

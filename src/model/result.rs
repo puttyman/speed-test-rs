@@ -336,6 +336,27 @@ impl RunResult {
             && (self.transport != Transport::Http || self.streams <= TWO_WAY_HTTP_STREAMS)
     }
 
+    /// The average speed of `dir` alone, to compare the two-way speed with, which is an average
+    /// too. The result of the direction itself is the 90th percentile of its requests: on an
+    /// uneven link that is above the average, and every two-way stage would look slower.
+    pub fn alone_bps(&self, dir: Direction) -> Option<f64> {
+        let (timed, points) = match dir {
+            Direction::Download => (self.summary.download_avg_bps, &self.points.download),
+            Direction::Upload => (self.summary.upload_avg_bps, &self.points.upload),
+        };
+        timed
+            .or_else(|| {
+                let (bytes, ms) = points
+                    .iter()
+                    .filter(|p| p.duration_ms > 0.0)
+                    .fold((0, 0.0), |(bytes, ms), p| {
+                        (bytes + p.bytes, ms + p.duration_ms)
+                    });
+                (ms > 0.0).then_some(bytes as f64 * 8.0 / (ms / 1000.0))
+            })
+            .filter(|bps| bps.is_finite() && *bps > 0.0)
+    }
+
     /// Download (and upload) time of a timed run, from its phases.
     pub fn timed_direction_ms(&self) -> Option<u32> {
         self.phases

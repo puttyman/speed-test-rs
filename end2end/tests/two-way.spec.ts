@@ -233,6 +233,55 @@ test("a refused extra connection keeps the ordinary result", async ({ page }) =>
   await link.close();
 });
 
+test("connections that break during the stage keep the ordinary result", async ({ page }) => {
+  test.setTimeout(120_000);
+  const link = await slowLink();
+  const label = `Broken ${uid()}`;
+  await setupTwoWay(page, label, "websocket", link.url, 5000);
+  link.limit(50);
+  await startRun(page);
+  await expect(page.locator(".hero-caption")).toContainText("Two-way ·", { timeout: 60_000 });
+  // Both directions have moved data by now.
+  await page.waitForTimeout(1500);
+  expect(link.dropData()).toBeGreaterThanOrEqual(2);
+  await expect(page.locator(".start-button")).toHaveText("Test again", { timeout: 30_000 });
+  await expect(page.locator('.phase-cell[data-phase="Two-way"]')).toContainText("Unavailable");
+  const run = await fetchRun(page, label);
+  expect(run.two_way.status).toBe("failed");
+  expect(run.summary.download_bps).toBeGreaterThan(0);
+  expect(run.summary.upload_bps).toBeGreaterThan(0);
+  expect(run.summary.two_way_download_bps).toBeUndefined();
+  expect(run.summary.two_way_upload_bps).toBeUndefined();
+  await link.close();
+});
+
+for (const transport of ["websocket", "http"] as const) {
+  test(`uploads stay within the server's size limit (${transport})`, async ({ page }) => {
+    test.setTimeout(120_000);
+    const maxBytes = 200_000;
+    const link = await slowLink({ wired: true, maxBytes });
+    const sizes: number[] = [];
+    page.on("response", (r) => {
+      const received = r.headers()["x-received-bytes"];
+      if (received) sizes.push(Number(received));
+    });
+    page.on("websocket", (ws) =>
+      ws.on("framesent", ({ payload }) => {
+        const upload = typeof payload === "string" && /"t":"upload".*"bytes":(\d+)/.exec(payload);
+        if (upload) sizes.push(Number(upload[1]));
+      }),
+    );
+    const label = `Limit ${uid()}`;
+    await setupTwoWay(page, label, transport, link.url);
+    link.limit(40);
+    await runToCompletion(page);
+    expect((await fetchRun(page, label)).two_way.status).toBe("done");
+    expect(sizes.length).toBeGreaterThan(10);
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(maxBytes);
+    await link.close();
+  });
+}
+
 test("Stop works during the two-way stage", async ({ page }) => {
   test.setTimeout(120_000);
   const link = await slowLink();

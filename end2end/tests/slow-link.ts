@@ -9,13 +9,15 @@ type Flow = { from: net.Socket; to: net.Socket; waiting: number; closed: boolean
  * passes through it in both directions together, as on Wi-Fi, where both share the same air.
  * With `wired`, each direction has that speed for itself, as on a cable. There is no limit
  * until `limit` is called, so the page itself loads fast. With `maxDataSockets`, connections
- * for test data after that many are dropped.
+ * for test data after that many are dropped. With `maxBytes`, the page is told that the server
+ * takes no larger requests.
  */
-export async function slowLink(opts: { maxDataSockets?: number; wired?: boolean } = {}) {
+export async function slowLink(opts: { maxDataSockets?: number; wired?: boolean; maxBytes?: number } = {}) {
   const target = new URL(BASE);
   type Lane = { queue: { flow: Flow; data: Buffer }[]; budget: number };
   const lanes: Lane[] = Array.from({ length: opts.wired ? 2 : 1 }, () => ({ queue: [], budget: 0 }));
   const sockets = new Set<net.Socket>();
+  const dataClients = new Set<net.Socket>();
   let bytesPerMs = Infinity;
   let dataSockets = 0;
 
@@ -49,9 +51,20 @@ export async function slowLink(opts: { maxDataSockets?: number; wired?: boolean 
     last = now;
   }, 2);
 
-  const pipe = (from: net.Socket, to: net.Socket, { queue }: Lane) => {
+  /** Puts `maxBytes` in the place of the server's own limit, in as many characters. */
+  const withLimit = (data: Buffer) => {
+    const key = '"max_bytes_per_request":';
+    const at = opts.maxBytes ? data.indexOf(key) + key.length : 0;
+    if (at < key.length) return data;
+    const digits = /^\d+/.exec(data.subarray(at, at + 20).toString("latin1"))![0].length;
+    data.write(String(opts.maxBytes).padStart(digits), at, "latin1");
+    return data;
+  };
+
+  const pipe = (from: net.Socket, to: net.Socket, { queue }: Lane, change = (data: Buffer) => data) => {
     const flow: Flow = { from, to, waiting: 0, closed: false };
-    from.on("data", (data: Buffer) => {
+    from.on("data", (received: Buffer) => {
+      const data = change(received);
       flow.waiting += data.length;
       if (flow.waiting >= room()) from.pause();
       if (bytesPerMs === Infinity && queue.length === 0) return send({ flow, data });
@@ -68,16 +81,16 @@ export async function slowLink(opts: { maxDataSockets?: number; wired?: boolean 
   const server = net.createServer((client) => {
     client.once("data", (first: Buffer) => {
       client.pause();
-      if (first.subarray(0, 12).toString() === "GET /ws/data" && ++dataSockets > (opts.maxDataSockets ?? Infinity)) {
-        client.destroy();
-        return;
+      if (first.subarray(0, 12).toString() === "GET /ws/data") {
+        if (++dataSockets > (opts.maxDataSockets ?? Infinity)) return client.destroy();
+        dataClients.add(client);
       }
       const upstream = net.connect(Number(target.port || 80), target.hostname);
       sockets.add(upstream);
       upstream.setNoDelay(true);
       client.setNoDelay(true);
       pipe(client, upstream, lanes[0]);
-      pipe(upstream, client, lanes[lanes.length - 1]);
+      pipe(upstream, client, lanes[lanes.length - 1], withLimit);
       client.unshift(first);
       client.resume();
     });
@@ -91,6 +104,12 @@ export async function slowLink(opts: { maxDataSockets?: number; wired?: boolean 
     /** Limits both directions together, in megabits per second. */
     limit(mbps: number) {
       bytesPerMs = (mbps * 1e6) / 8 / 1000;
+    },
+    /** Breaks the open connections for test data; returns how many there were. */
+    dropData() {
+      const open = [...dataClients].filter((s) => !s.destroyed);
+      for (const s of open) s.destroy();
+      return open.length;
     },
     async close() {
       clearInterval(timer);

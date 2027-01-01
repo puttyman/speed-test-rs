@@ -252,8 +252,13 @@ keeps its name.
 - This is not the p90 of the requests, as for one direction (§5.5). On a shared link the requests
   of one direction wait while the other runs, and each direction has its best moments at other
   times, so two p90s add up to far more than the link carries (370 Mbps on a 300 Mbps link,
-  measured). On a steady link the p90 and the average of one direction are close, so "alone" and
-  "two-way" still compare well; on a very uneven one, the slowdown reads a few percent high.
+  measured).
+- **"Alone" is an average too** (`RunResult::alone_bps`), so that both sides of the comparison are
+  measured alike: the average of a timed direction, or else the bytes of all its requests divided
+  by their time. On an uneven link the p90 is above the average, and each stage would look slower
+  than it was. So "alone" can be a little below the Download and Upload results, and the card
+  says so.
+- **Uploads stay within the server's request limit** (`max_bytes_per_request`), like all others.
 - **Nothing of the stage enters the ordinary numbers**: download, upload, peak, average, latency
   under load and the scores are the same with and without it.
 - **Comparable or not** (`RunResult::two_way_comparable`): `quick` only sends small requests, so
@@ -686,8 +691,8 @@ crossfades are immediate, and view transitions are turned off.
     two-way runs both speeds with the latency during that stage
 - **Two-way card**, only after a run with a two-way stage: one sentence ("Download slowed by 43%,
   upload by 60%"), each speed alone → two-way, and the delay idle → two-way. A direction that
-  reaches at least 90% of its speed alone "kept its speed". Without a fair comparison (§5.3) it
-  gives the two-way values only.
+  reaches at least 90% of its average speed alone "kept its speed". Without a fair comparison
+  (§5.3) it gives the two-way values only.
 - **Throughput chart with a two-way stage**: both lines lie over the same time in a shaded,
   named section, with a dashed line at each speed alone ("600 alone"). The tooltip and the
   values table give both directions there. Charts of other runs look as before.
@@ -1140,7 +1145,7 @@ plainly: the test measures the slowest hop between the browser and the server.
 | UI and motion | Visual regression screenshots (light, dark, 360 px, reduced motion). Checks that the animation stays off the measurement path: a `quick` run with particles on and off gives results within 5%. | Playwright |
 | PWA | Manifest is valid, service worker registers over HTTPS (mkcert certificate in CI), the app shell loads offline, and `/api` and `/ws` requests are never served from cache | Playwright |
 | Multi-device | Simulated clients (tokio-tungstenite) for presence fan-out, group lifecycle, server byte-counter rates, fairness math (unit), overlap flagging; Playwright with 3 browser contexts for the panel and group flow | `cargo test --features ssr` + Playwright |
-| Two-way | The stage in every profile, its numbers and that it leaves the others alone (unit); one client that downloads and uploads on separate sockets, the 17th data socket refused, two-way groups and pages that are too old (integration); `two-way.spec.ts`: both directions overlap in time over WebSocket and HTTP, the switches, strip, graph and card, a group of two, and a proxy that stands in for a slow link (one budget for both directions), a wired one (a budget for each) and a refused connection, and Stop (`slow-link.ts`) | `cargo test --features ssr` + Playwright |
+| Two-way | The stage in every profile, its numbers and that it leaves the others alone (unit); one client that downloads and uploads on separate sockets, the 17th data socket refused, two-way groups and pages that are too old (integration); `two-way.spec.ts`: both directions overlap in time over WebSocket and HTTP, the switches, strip, graph and card, a group of two, and a proxy that stands in for a slow link (one budget for both directions), a wired one (a budget for each), a refused connection, connections that break during the stage and a server with a small request limit, and Stop (`slow-link.ts`) | `cargo test --features ssr` + Playwright |
 | Labels and history | First-run default label, last-label prefill, auto-save, chip selection, rename, compare deltas | Playwright + server integration |
 | Accuracy | Run behind `tc netem` / `tc tbf` in a test container (e.g. 100 Mbit, 20 ms delay, 1% loss) and assert results within ±10% | A CI job (Linux runner, privileged) or a manual script |
 | Binary smoke test | For each release target that can run on a CI runner (linux x86_64/arm64, macOS, Windows): copy the binary **alone** into an empty temp directory, start it, and check that `/`, `/api/health`, `/pkg/speed-test-rs.wasm` (`application/wasm`) and the CSS all return 200. Then run `healthcheck`. This catches missing embedded assets. | CI matrix |

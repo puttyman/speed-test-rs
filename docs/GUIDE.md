@@ -334,8 +334,11 @@ before trusting a number:
 - **Percentages need a fair comparison.** The `quick` profile only moves small files, and HTTP
   mode with more than 2 streams has to use fewer of them in both directions, so those results show
   the two-way speeds without one. Use the `standard` profile to compare.
-- Two-way speeds are averages of what really got through. They are kept apart: download, upload,
-  latency under load and the ratings are the same as without the stage.
+- **Averages are compared with averages.** Two-way speeds are averages of what really got
+  through, and so are the speeds "alone" in this card and on the graph. The Download and Upload
+  results above it are the 90th percentile, so they can be a little higher.
+- Two-way speeds are kept apart: download, upload, latency under load and the ratings are the
+  same as without the stage.
 - **Going back to 0.3.x** keeps your history readable, but editing a run's label or notes there
   removes its two-way values.
 

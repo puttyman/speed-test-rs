@@ -122,12 +122,18 @@ impl Link {
         }
     }
 
-    /// Uploads over `streams` streams until it is dropped. `arrived` gets the size of each
-    /// request the server has confirmed.
-    async fn upload_nonstop(&self, share: u64, streams: u8, arrived: &dyn Fn(u64)) -> Result<()> {
+    /// Uploads over `streams` streams until it is dropped, in requests of at most
+    /// `max_request` bytes. `arrived` gets the size of each request the server has confirmed.
+    async fn upload_nonstop(
+        &self,
+        share: u64,
+        max_request: u64,
+        streams: u8,
+        arrived: &dyn Fn(u64),
+    ) -> Result<()> {
         match self {
-            Link::Ws(t) => t.upload_nonstop(share, arrived).await,
-            Link::Http(t) => t.upload_nonstop(share, streams, arrived).await,
+            Link::Ws(t) => t.upload_nonstop(share, max_request, arrived).await,
+            Link::Http(t) => t.upload_nonstop(share, max_request, streams, arrived).await,
         }
     }
 
@@ -738,7 +744,10 @@ impl Run<'_> {
                 bytes: before + bytes,
             });
         };
-        self.link.upload_nonstop(share, streams, &arrived).await
+        let max_request = self.limits.max_bytes_per_request;
+        self.link
+            .upload_nonstop(share, max_request, streams, &arrived)
+            .await
     }
 
     /// How long a request took. An upload is never shorter than the client saw, minus its round

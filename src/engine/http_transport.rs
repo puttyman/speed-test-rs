@@ -291,16 +291,19 @@ impl HttpTransport {
     }
 
     /// Uploads over `streams` parallel streams until it is dropped. Each stream sends its
-    /// requests one after the other, `share` bytes at first, at its own pace: while one waits
-    /// for a reply, the others go on. `arrived` gets the size of every finished request.
+    /// requests one after the other, `share` bytes at first and never more than `max_request`,
+    /// at its own pace: while one waits for a reply, the others go on. `arrived` gets the size
+    /// of every finished request.
     pub async fn upload_nonstop(
         &self,
         share: u64,
+        max_request: u64,
         streams: u8,
         arrived: &dyn Fn(u64),
     ) -> Result<()> {
+        let max = max_request.clamp(1, HTTP_UPLOAD_CHUNK_BYTES);
         let each = (1..=u64::from(streams)).map(|i| async move {
-            let mut size = share.clamp(1, HTTP_UPLOAD_CHUNK_BYTES);
+            let mut size = share.clamp(1, max);
             // First a request of another size in each, so that they don't all pause together.
             let first = (size * i / u64::from(streams)).max(1);
             self.upload_request(first).await?;
@@ -310,7 +313,7 @@ impl HttpTransport {
                 self.upload_request(size).await?;
                 arrived(size);
                 if now() - start < TWO_WAY_GROW_BELOW_MS {
-                    size = (size * 2).min(HTTP_UPLOAD_CHUNK_BYTES);
+                    size = (size * 2).min(max);
                 }
             }
         });
