@@ -7,7 +7,7 @@ use uuid::Uuid;
 use super::icons;
 use super::length_slider::format_length;
 use super::presence::{peer_phase, peer_rate, use_presence};
-use crate::components::phase_timeline::PHASES;
+use crate::components::phase_timeline::phase_label;
 use crate::model::protocol::{Peer, Phase};
 use crate::model::units::format_rate;
 use crate::ui_state::use_ui_state;
@@ -20,10 +20,7 @@ pub fn phase_title(phase: Phase) -> &'static str {
     match phase {
         Phase::Pause => "Pause",
         Phase::Idle => "Starting",
-        p => PHASES
-            .iter()
-            .find(|(x, _)| *x == p)
-            .map_or("Test", |(_, n)| n),
+        p => phase_label(p).unwrap_or("Test"),
     }
 }
 
@@ -115,7 +112,7 @@ pub fn DevicesPanel(
                     Some(match peer_phase(&p.state) {
                         None => view! { <span class="device-label">{p.label?}</span> }.into_any(),
                         Some(phase) => {
-                            let speed = matches!(phase, Phase::Download | Phase::Upload)
+                            let speed = matches!(phase, Phase::Download | Phase::Upload | Phase::TwoWay)
                                 .then(|| {
                                     let (v, u) = format_rate(
                                         peer_rate(&p.state).unwrap_or(0.0),

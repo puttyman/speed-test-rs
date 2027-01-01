@@ -3,28 +3,60 @@
 
 use leptos::prelude::*;
 
+use super::charts::Series;
 use super::length_slider::format_length;
 use crate::model::units::{Unit, format_rate};
 
 const UNAVAILABLE: &str = "Unavailable";
 
-/// Both speeds in one line: "↓ 340  ↑ 210 Mbps". The unit is named twice when the two
-/// differ, and a missing speed is called "Unavailable".
-pub fn pair_text(down: Option<f64>, up: Option<f64>, unit: Unit) -> String {
+/// Both speeds as number and unit, download first; `None` without any. The unit is only
+/// given once when the two share it, and a missing speed is called "Unavailable".
+pub fn pair_parts(
+    down: Option<f64>,
+    up: Option<f64>,
+    unit: Unit,
+) -> Option<[(String, &'static str); 2]> {
     let rate = |v: Option<f64>| {
         v.filter(|v| v.is_finite() && *v >= 0.0)
             .map(|v| format_rate(v, unit))
     };
+    let missing = || (UNAVAILABLE.to_owned(), "");
     match (rate(down), rate(up)) {
-        (None, None) => UNAVAILABLE.to_owned(),
-        (Some((d, du)), Some((u, uu))) if du == uu => format!("↓ {d}  ↑ {u} {uu}"),
-        (d, u) => {
-            let text = |v: Option<(String, &str)>| {
-                v.map_or_else(|| UNAVAILABLE.to_owned(), |(v, unit)| format!("{v} {unit}"))
-            };
-            format!("↓ {}  ↑ {}", text(d), text(u))
-        }
+        (None, None) => None,
+        (Some((d, du)), Some((u, uu))) if du == uu => Some([(d, ""), (u, uu)]),
+        (d, u) => Some([d.unwrap_or_else(missing), u.unwrap_or_else(missing)]),
     }
+}
+
+/// Both speeds in one line: "↓ 340  ↑ 210 Mbps" (see [`pair_parts`]).
+pub fn pair_text(down: Option<f64>, up: Option<f64>, unit: Unit) -> String {
+    let text = |(v, u): (String, &str)| format!("{v} {u}").trim_end().to_owned();
+    match pair_parts(down, up, unit) {
+        Some([d, u]) => format!("↓ {}  ↑ {}", text(d), text(u)),
+        None => UNAVAILABLE.to_owned(),
+    }
+}
+
+/// The two speeds of [`pair_parts`], each with its arrow and color.
+pub fn pair_view(parts: [(String, &'static str); 2]) -> impl IntoView {
+    let [down, up] = parts;
+    [
+        ("Download ", "↓", Series::Download, down),
+        ("Upload ", "↑", Series::Upload, up),
+    ]
+    .map(|(name, arrow, series, (value, unit))| {
+        let missing = value == UNAVAILABLE;
+        view! {
+            <span class=format!("pair-part {}", series.class()) class:is-missing=missing>
+                <span class="visually-hidden">{name}</span>
+                <span class="pair-arrow" aria-hidden="true">{arrow}</span>
+                " "
+                <span class="value">{value}</span>
+                " "
+                {(!unit.is_empty()).then(|| view! { <span class="unit">{unit}</span> })}
+            </span>
+        }
+    })
 }
 
 /// What the switch does and how much time it adds.
@@ -69,8 +101,45 @@ pub fn TwoWaySwitch(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::model::profile::PhaseStatus;
+    use crate::model::result::{RunResult, Summary, Transport, TwoWayRecord};
+
+    /// A finished run with a two-way stage.
+    pub(crate) fn run() -> RunResult {
+        RunResult {
+            id: uuid::Uuid::nil(),
+            created_at: String::new(),
+            label: None,
+            notes: None,
+            transport: Transport::Websocket,
+            profile: "standard".into(),
+            streams: 1,
+            client: Default::default(),
+            tls: false,
+            group_id: None,
+            concurrency: Default::default(),
+            summary: Summary {
+                download_bps: Some(600e6),
+                upload_bps: Some(520e6),
+                latency_ms: Some(2.0),
+                two_way_download_bps: Some(340e6),
+                two_way_upload_bps: Some(210e6),
+                two_way_latency_ms: Some(38.0),
+                ..Default::default()
+            },
+            scores: Default::default(),
+            points: Default::default(),
+            phases: Vec::new(),
+            two_way: Some(TwoWayRecord {
+                status: PhaseStatus::Done,
+                start_ms: 20_000,
+                end_ms: 30_000,
+            }),
+            duration_ms: 30_500,
+        }
+    }
 
     #[test]
     fn both_speeds_in_one_text() {

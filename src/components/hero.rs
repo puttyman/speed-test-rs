@@ -5,6 +5,7 @@
 use leptos::prelude::*;
 
 use super::MetricKind;
+use super::charts::Series;
 use super::motion::CountUp;
 use crate::ui_state::use_ui_state;
 
@@ -16,6 +17,9 @@ pub fn HeroTop(
     headline: Signal<bool>,
     #[prop(into)] value: Signal<Option<f64>>,
     #[prop(into)] kind: Signal<MetricKind>,
+    /// Both live speeds (download, upload) during a two-way stage, instead of the value.
+    #[prop(into)]
+    pair: Signal<Option<(Option<f64>, Option<f64>)>>,
     /// Seconds until a group test starts, instead of the value.
     #[prop(into)]
     countdown: Signal<Option<u32>>,
@@ -35,6 +39,9 @@ pub fn HeroTop(
     let kind = Memo::new(move |_| kind.get());
     let countdown = Memo::new(move |_| countdown.get());
     let headline = Memo::new(move |_| headline.get());
+    let has_pair = Memo::new(move |_| pair.with(Option::is_some));
+    let pair_down = Signal::derive(move || pair.get().and_then(|p| p.0));
+    let pair_up = Signal::derive(move || pair.get().and_then(|p| p.1));
     view! {
         <div class="hero-top" class:is-headline=move || headline.get()>
             <div class="hero-text">
@@ -54,15 +61,38 @@ pub fn HeroTop(
                         }
                             .into_any();
                     }
-                    // One count-up per kind, so a unit change never tweens
-                    // across units.
-                    let k = kind.get();
                     // A running phase without a value yet shows "···"; never a
                     // placeholder dash, which renders as a solid bar at hero size.
-                    let format = move |v: Option<f64>| match v {
-                        None => ("···".to_string(), ""),
-                        v => k.format(v, ui.units.get()),
+                    let format = move |k: MetricKind| {
+                        move |v: Option<f64>| match v {
+                            None => ("···".to_string(), ""),
+                            v => k.format(v, ui.units.get()),
+                        }
                     };
+                    if has_pair.get() {
+                        let one = |name: &'static str, arrow: &'static str, series: Series, value: Signal<Option<f64>>| {
+                            view! {
+                                <p
+                                    class=format!("hero-value {}", series.class())
+                                    class:is-pending=move || value.with(Option::is_none)
+                                >
+                                    <span class="visually-hidden">{name}</span>
+                                    <span class="pair-arrow" aria-hidden="true">{arrow}</span>
+                                    <CountUp value=value format=format(MetricKind::Rate)/>
+                                </p>
+                            }
+                        };
+                        return view! {
+                            <div class="hero-pair">
+                                {one("Download ", "↓", Series::Download, pair_down)}
+                                {one("Upload ", "↑", Series::Upload, pair_up)}
+                            </div>
+                        }
+                            .into_any();
+                    }
+                    // One count-up per kind, so a unit change never tweens
+                    // across units.
+                    let format = format(kind.get());
                     view! {
                         <p class="hero-value" class:is-pending=move || value.with(Option::is_none)>
                             <CountUp value=value format=format/>

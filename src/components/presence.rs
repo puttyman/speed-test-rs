@@ -33,7 +33,8 @@ pub fn countdown_digit(remaining_ms: f64) -> Option<u32> {
 }
 
 /// The rate that matters for a peer's state: its download rate while
-/// downloading, upload while uploading, otherwise the larger of the two.
+/// downloading, upload while uploading, both together in a two-way stage, otherwise the
+/// larger of the two.
 pub fn peer_rate(state: &PeerState) -> Option<f64> {
     match *state {
         PeerState::Idle => None,
@@ -45,6 +46,7 @@ pub fn peer_rate(state: &PeerState) -> Option<f64> {
         } => Some(match phase {
             Phase::Download => down_bps,
             Phase::Upload => up_bps,
+            Phase::TwoWay => down_bps + up_bps,
             _ => down_bps.max(up_bps),
         }),
     }
@@ -662,6 +664,7 @@ mod tests {
         assert_eq!(peer_rate(&testing(Phase::Download)), Some(100.0));
         assert_eq!(peer_rate(&testing(Phase::Upload)), Some(20.0));
         assert_eq!(peer_rate(&testing(Phase::Latency)), Some(100.0));
+        assert_eq!(peer_rate(&testing(Phase::TwoWay)), Some(120.0));
         let peers = vec![
             peer(1, true, testing(Phase::Download)),
             peer(2, false, PeerState::Idle),

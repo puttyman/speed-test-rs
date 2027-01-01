@@ -20,6 +20,8 @@ use uuid::Uuid;
 pub const TRAVEL_S: f64 = 1.5;
 /// Thickest trunk at the server (px) with several devices.
 const TRUNK_MAX: f64 = 150.0;
+/// Space between the two streams of a split lane (px).
+const SPLIT_GAP: f64 = 6.0;
 
 /// One line between the server and a device.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -29,6 +31,8 @@ pub struct FlowLane {
     pub slot: u8,
     pub down_bps: f64,
     pub up_bps: f64,
+    /// Both directions at once: two streams, one above the other.
+    pub split: bool,
     /// Drawn solid; a device that hasn't joined (or dropped out) is dashed.
     pub linked: bool,
 }
@@ -96,6 +100,18 @@ pub fn px_per_bps(n: usize, h: f64, lane_peak: f64, total_peak: f64) -> f64 {
         return h * (0.3 + 0.55 * flow_intensity(lane_peak)) / lane_peak;
     }
     (row_height(n) * 0.84 / lane_peak).min(TRUNK_MAX.min(h * 0.9) / total_peak)
+}
+
+/// Space between two streams of these widths: none when one of them is gone.
+fn split_gap(down_w: f64, up_w: f64) -> f64 {
+    SPLIT_GAP.min(down_w).min(up_w)
+}
+
+/// Where the two streams of a split lane go, from the middle of the lane: the download above,
+/// the upload below, together centered. A stream that is alone runs in the middle.
+pub fn split_offsets(down_w: f64, up_w: f64) -> (f64, f64) {
+    let half = (down_w + split_gap(down_w, up_w) + up_w) / 2.0;
+    (down_w / 2.0 - half, half - up_w / 2.0)
 }
 
 /// Centers of `widths` stacked without gaps around `mid`.
@@ -263,6 +279,23 @@ mod imp {
         down: f64,
         up: f64,
         history: History,
+        /// Two streams until this moment (s): the last of a two-way stage still has to cross.
+        split_until: f64,
+    }
+
+    impl Track {
+        /// What the lane's thickness stands for: both streams, or the larger one.
+        fn load(&self, now: f64) -> f64 {
+            if self.is_split(now) {
+                self.down + self.up
+            } else {
+                self.down.max(self.up)
+            }
+        }
+
+        fn is_split(&self, now: f64) -> bool {
+            now < self.split_until
+        }
     }
 
     #[derive(Default)]
@@ -533,6 +566,7 @@ mod imp {
                             down: 0.0,
                             up: 0.0,
                             history: History::default(),
+                            split_until: f64::NEG_INFINITY,
                         },
                     ),
                 }
@@ -544,8 +578,11 @@ mod imp {
             t.down = mix(t.down, t.lane.down_bps.max(0.0), k);
             t.up = mix(t.up, t.lane.up_bps.max(0.0), k);
             t.history.push(now, t.down, t.up);
-            peak = peak.max(t.down).max(t.up);
-            total += t.down.max(t.up);
+            if t.lane.split {
+                t.split_until = now + 2.0 * TRAVEL_S;
+            }
+            peak = peak.max(t.load(now));
+            total += t.load(now);
         }
         // The scale follows a rise at once and relaxes slowly, so a dip shows
         // as a thinner stream rather than a new scale.
@@ -599,10 +636,12 @@ mod imp {
         let x = |k: usize| w * k as f64 / steps as f64;
         let row = row_height(n);
 
-        // Thickness (down, up) and center of every lane along the way.
+        // Thickness (down, up) and center of every lane along the way, and how far its two
+        // streams are from that center.
         let mut down = vec![vec![0.0; steps + 1]; n];
         let mut up = down.clone();
         let mut center = down.clone();
+        let mut offset = vec![vec![(0.0, 0.0); steps + 1]; n];
         for k in 0..=steps {
             let p = k as f64 / steps as f64;
             let mut widths = vec![0.0; n];
@@ -617,13 +656,27 @@ mod imp {
                 };
                 down[i][k] = d * ppb;
                 up[i][k] = u * ppb;
-                widths[i] = down[i][k].max(up[i][k]).max(IDLE_WIDTH);
+                let (d, u) = (down[i][k], up[i][k]);
+                widths[i] = if t.is_split(now) {
+                    d + split_gap(d, u) + u
+                } else {
+                    d.max(u)
+                }
+                .max(IDLE_WIDTH);
             }
             for (i, c) in stack_centers(&widths, h / 2.0).into_iter().enumerate() {
                 let y = h / 2.0 + (i as f64 - (n as f64 - 1.0) / 2.0) * row;
                 center[i][k] = mix(c, y, ease(p));
-                down[i][k] *= taper(n, p, down[i][k]);
-                up[i][k] *= taper(n, p, up[i][k]);
+                if sim.tracks[i].is_split(now) {
+                    // Both together narrow to the device's icon.
+                    let f = taper(n, p, down[i][k] + up[i][k]);
+                    down[i][k] *= f;
+                    up[i][k] *= f;
+                    offset[i][k] = split_offsets(down[i][k], up[i][k]);
+                } else {
+                    down[i][k] *= taper(n, p, down[i][k]);
+                    up[i][k] *= taper(n, p, up[i][k]);
+                }
             }
         }
 
@@ -655,7 +708,11 @@ mod imp {
                 if widest < MIN_WIDTH {
                     continue;
                 }
-                let at = |k: usize, s: f64| (x(k), center[i][k] + s * thick[k] / 2.0);
+                let middle = |k: usize| {
+                    let (d, u) = offset[i][k];
+                    center[i][k] + if forward { d } else { u }
+                };
+                let at = |k: usize, s: f64| (x(k), middle(k) + s * thick[k] / 2.0);
                 let strands =
                     ((widest / 7.0).round() as usize).clamp(2, if light { 5 } else { 21 });
                 for (a, b) in runs(steps, |k| thick[k] > MIN_WIDTH) {
@@ -921,5 +978,14 @@ mod tests {
             w.frame(16.0);
         }
         assert!(!w.tripped);
+    }
+
+    #[test]
+    fn both_directions_side_by_side() {
+        // One above the other, together centered, 6 px between them.
+        assert_eq!(split_offsets(40.0, 20.0), (-13.0, 23.0));
+        // No jump when one of them stops.
+        assert_eq!(split_offsets(40.0, 0.0).0, 0.0);
+        assert_eq!(split_offsets(0.0, 40.0).1, 0.0);
     }
 }

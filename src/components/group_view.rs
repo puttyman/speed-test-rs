@@ -106,6 +106,14 @@ pub fn plan_progress(
     (statuses, None, 0.0)
 }
 
+/// The title of a pause before `next`.
+pub fn pause_title(next: Option<&crate::model::profile::Step>) -> &'static str {
+    match next {
+        Some(crate::model::profile::Step::TimedTwoWay { .. }) => "Switching to both directions",
+        _ => "Switching to upload",
+    }
+}
+
 /// Samples in the rolling mean of the stacked charts (4 x 250 ms).
 pub const SMOOTH_SAMPLES: usize = 4;
 
@@ -132,7 +140,7 @@ pub fn use_group_total() -> Signal<Option<f64>> {
                     // Not in the pause: the server's rates cover the last second, so
                     // they are still falling there.
                     PeerState::Testing {
-                        phase: Phase::Download | Phase::Upload,
+                        phase: Phase::Download | Phase::Upload | Phase::TwoWay,
                         down_bps,
                         up_bps,
                         ..
@@ -468,5 +476,18 @@ mod tests {
         assert_eq!(share_text(Some(0.4249)), "42%");
         assert_eq!(share_text(Some(1.2)), "100%");
         assert_eq!(share_text(None), PLACEHOLDER);
+    }
+
+    #[test]
+    fn the_pause_says_what_comes_next() {
+        use crate::model::profile::Step;
+        assert_eq!(
+            pause_title(Some(&Step::TimedUpload { duration_ms: 1 })),
+            "Switching to upload"
+        );
+        assert_eq!(
+            pause_title(Some(&Step::TimedTwoWay { duration_ms: 1 })),
+            "Switching to both directions"
+        );
     }
 }

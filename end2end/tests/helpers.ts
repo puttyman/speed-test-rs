@@ -106,16 +106,18 @@ export async function savedRun(page: Page, label: string): Promise<string> {
 }
 
 /**
- * Records every hero caption the page renders from now on; returns a function that reads them.
+ * Records every text of the first element that matches `selector`, from now on; returns a
+ * function that reads them.
  * Use it for text that is only shown for a while during a run: the transfers can keep a page
  * (WebKit above all) too busy to answer Playwright's polling until the text is gone again.
  */
-export async function recordCaptions(page: Page): Promise<() => Promise<string[]>> {
-  await page.evaluate(() => {
+export async function recordTexts(page: Page, selector: string): Promise<() => Promise<string[]>> {
+  await page.evaluate((selector) => {
+    const w = window as unknown as { __texts?: Record<string, string[]> };
     const seen: string[] = [];
-    (window as unknown as { __captions: string[] }).__captions = seen;
+    (w.__texts ??= {})[selector] = seen;
     const record = () => {
-      const text = document.querySelector(".hero-caption")?.textContent ?? "";
+      const text = document.querySelector(selector)?.textContent ?? "";
       if (text !== seen[seen.length - 1]) seen.push(text);
     };
     record();
@@ -124,9 +126,17 @@ export async function recordCaptions(page: Page): Promise<() => Promise<string[]
       characterData: true,
       subtree: true,
     });
-  });
+  }, selector);
   return () =>
-    page.evaluate(() => (window as unknown as { __captions: string[] }).__captions);
+    page.evaluate(
+      (selector) => (window as unknown as { __texts: Record<string, string[]> }).__texts[selector],
+      selector,
+    );
+}
+
+/** Records every hero caption (see `recordTexts`). */
+export function recordCaptions(page: Page): Promise<() => Promise<string[]>> {
+  return recordTexts(page, ".hero-caption");
 }
 
 /** A new browser context ("device") with its own storage. */

@@ -1,5 +1,15 @@
 import { test, expect } from "@playwright/test";
-import { fetchRun, hydrated, runToCompletion, setup, setupTwoWay, uid, watchErrors } from "./helpers";
+import {
+  fetchRun,
+  hydrated,
+  recordCaptions,
+  recordTexts,
+  runToCompletion,
+  setup,
+  setupTwoWay,
+  uid,
+  watchErrors,
+} from "./helpers";
 
 // The two-way speed test: download and upload at the same time (SPEC §5.3, §5.4). Every stage
 // lasts 2.5 s here, with the test-only `?timed_ms=` override.
@@ -67,4 +77,26 @@ test("with the switch off nothing two-way is saved", async ({ page }) => {
   await runToCompletion(page);
   await expect(page.locator(".phase-cell")).toHaveCount(4);
   expect(JSON.stringify(await fetchRun(page, label))).not.toContain("two_way");
+});
+
+test("the strip and the big number show both directions", async ({ page }) => {
+  test.setTimeout(90_000);
+  await setupTwoWay(page, `Live ${uid()}`);
+  await expect(page.locator(".phase-cell")).toHaveCount(5);
+  const captions = await recordCaptions(page);
+  const pairs = await recordTexts(page, ".hero-pair");
+  const announced = await recordTexts(page, '[aria-live="polite"][role="status"]');
+  await runToCompletion(page);
+  expect(await captions()).toContainEqual(expect.stringMatching(/^Two-way · \d+ s left/));
+  expect(await pairs()).toContainEqual(expect.stringMatching(/\d.*bps.*\d.*bps/));
+  expect(await announced()).toContainEqual(
+    expect.stringMatching(/^Two-way done: download [\d.]+ [MG]bps, upload [\d.]+ [MG]bps\. Test finished\./),
+  );
+  const cell = page.locator('.phase-cell[data-phase="Two-way"]');
+  await expect(cell).toHaveClass(/is-done/);
+  await expect(cell.locator(".phase-value")).toHaveText(/↓ [\d.]+.*↑ [\d.]+ [MG]bps/);
+  await expect(cell.locator(".phase-detail")).toHaveText(/ms under load$/);
+  // Turning the switch off doesn't change the result on screen.
+  await page.locator('label[for="two-way-main"]').click();
+  await expect(page.locator(".phase-cell")).toHaveCount(5);
 });

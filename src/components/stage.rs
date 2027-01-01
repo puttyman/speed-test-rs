@@ -33,6 +33,8 @@ pub struct StageLane {
     pub you: bool,
     pub down_bps: f64,
     pub up_bps: f64,
+    /// In a two-way stage: both streams are drawn, one above the other.
+    pub two_way: bool,
     /// The speed shown next to the name.
     pub rate: Option<f64>,
     /// One or two words: "Joined", "Download", "32%".
@@ -60,6 +62,7 @@ fn peer_lane(peer: &Peer, me: Option<Uuid>, slot: Series, note: &str) -> StageLa
         you,
         down_bps: 0.0,
         up_bps: 0.0,
+        two_way: false,
         rate: None,
         note: note.to_string(),
         linked: true,
@@ -76,7 +79,8 @@ fn with_state(mut lane: StageLane, state: &PeerState) -> StageLane {
     } = *state
     {
         // The server's rates cover the last second, so they outlast a transfer.
-        if matches!(phase, Phase::Download | Phase::Upload) {
+        if matches!(phase, Phase::Download | Phase::Upload | Phase::TwoWay) {
+            lane.two_way = phase == Phase::TwoWay;
             lane.down_bps = down_bps;
             lane.up_bps = up_bps;
             lane.rate = Some(down_bps + up_bps);
@@ -87,12 +91,12 @@ fn with_state(mut lane: StageLane, state: &PeerState) -> StageLane {
 }
 
 /// A solo test: this device, and others while they are testing.
-/// `live` is this device's own (phase, bps) while it runs.
+/// `live` is this device's own (phase, download bps, upload bps) while it runs.
 pub fn solo_lanes(
     peers: &[Peer],
     order: &[Uuid],
     fallback_name: &str,
-    live: Option<(Phase, f64)>,
+    live: Option<(Phase, f64, f64)>,
 ) -> Vec<StageLane> {
     let you = peers.iter().find(|p| p.is_you).cloned().unwrap_or(Peer {
         id: Uuid::nil(),
@@ -111,13 +115,8 @@ pub fn solo_lanes(
             fallback_name.trim().into()
         };
     }
-    if let Some((phase, bps)) = live {
+    if let Some((phase, down_bps, up_bps)) = live {
         // The page's own reading is ahead of the server's peer updates.
-        let (down_bps, up_bps) = match phase {
-            Phase::Download => (bps, 0.0),
-            Phase::Upload => (0.0, bps),
-            _ => (0.0, 0.0),
-        };
         mine = with_state(
             mine,
             &PeerState::Testing {
@@ -238,6 +237,7 @@ pub fn result_lanes(result: &GroupResult, me: Option<Uuid>, unit: Unit) -> Vec<S
                 you,
                 down_bps: m.download_bps.unwrap_or(0.0),
                 up_bps: 0.0,
+                two_way: false,
                 rate: m.download_bps,
                 note,
                 linked: !m.incomplete,
@@ -268,6 +268,7 @@ pub fn Stage(
                     slot: if alone { 0 } else { l.slot },
                     down_bps: l.down_bps,
                     up_bps: l.up_bps,
+                    split: l.two_way,
                     linked: l.linked,
                 })
                 .collect::<Vec<_>>()
@@ -388,7 +389,7 @@ mod tests {
             peer(3, false, testing(Phase::Upload, 0.0, 5e6)),
         ];
         let order: Vec<Uuid> = peers.iter().map(|p| p.id).collect();
-        let l = solo_lanes(&peers, &order, "", Some((Phase::Download, 9e6)));
+        let l = solo_lanes(&peers, &order, "", Some((Phase::Download, 9e6, 0.0)));
         assert_eq!(l.len(), 2);
         assert_eq!(
             (l[0].id, l[0].down_bps, l[0].rate),
@@ -399,7 +400,7 @@ mod tests {
             (3, 5e6, "Upload")
         );
         // Latency has no speed to show.
-        let l = solo_lanes(&peers, &order, "", Some((Phase::Latency, 0.0)));
+        let l = solo_lanes(&peers, &order, "", Some((Phase::Latency, 0.0, 0.0)));
         assert_eq!((l[0].rate, l[0].note.as_str()), (None, "Latency"));
     }
 
@@ -451,5 +452,29 @@ mod tests {
         assert!(!l[2].linked);
         let l = group_lanes(&members, &now, None, true);
         assert_eq!((l[0].note.as_str(), l[0].rate), ("Ready", None));
+    }
+
+    #[test]
+    fn a_two_way_lane_carries_both_directions() {
+        let lanes = solo_lanes(&[], &[], "Laptop", Some((Phase::TwoWay, 340e6, 210e6)));
+        assert_eq!(
+            (lanes[0].down_bps, lanes[0].up_bps, lanes[0].rate),
+            (340e6, 210e6, Some(550e6))
+        );
+        assert!(lanes[0].two_way);
+        assert_eq!(lanes[0].note, "Two-way");
+        // A one-way lane is drawn as before.
+        let lanes = solo_lanes(&[], &[], "Laptop", Some((Phase::Upload, 0.0, 210e6)));
+        assert!(!lanes[0].two_way);
+        // Other devices, and the lanes of a group test.
+        let peers = [
+            peer(1, true, testing(Phase::TwoWay, 75e6, 15e6)),
+            peer(2, false, testing(Phase::TwoWay, 25e6, 5e6)),
+        ];
+        let l = solo_lanes(&peers, &[], "", None);
+        assert_eq!((l[1].two_way, l[1].rate), (true, Some(30e6)));
+        let l = group_lanes(&peers, &peers, None, false);
+        assert!(l.iter().all(|l| l.two_way));
+        assert_eq!((l[0].note.as_str(), l[1].note.as_str()), ("75%", "25%"));
     }
 }
