@@ -95,6 +95,9 @@ pub struct SummaryDeltas {
     pub up_loaded_latency_ms: Option<Delta>,
     pub up_loaded_jitter_ms: Option<Delta>,
     pub packet_loss_ratio: Option<Delta>,
+    pub two_way_download_bps: Option<Delta>,
+    pub two_way_upload_bps: Option<Delta>,
+    pub two_way_latency_ms: Option<Delta>,
 }
 
 /// One compared item.

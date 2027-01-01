@@ -34,10 +34,13 @@ pub enum Metric {
     DownLoaded,
     UpLoaded,
     Loss,
+    TwoWayDownload,
+    TwoWayUpload,
+    TwoWayLatency,
 }
 
 impl Metric {
-    pub const ALL: [Metric; 7] = [
+    pub const ALL: [Metric; 10] = [
         Metric::Download,
         Metric::Upload,
         Metric::Latency,
@@ -45,6 +48,9 @@ impl Metric {
         Metric::DownLoaded,
         Metric::UpLoaded,
         Metric::Loss,
+        Metric::TwoWayDownload,
+        Metric::TwoWayUpload,
+        Metric::TwoWayLatency,
     ];
 
     pub fn label(self) -> &'static str {
@@ -56,12 +62,23 @@ impl Metric {
             Metric::DownLoaded => "Latency during download",
             Metric::UpLoaded => "Latency during upload",
             Metric::Loss => "Packet loss",
+            Metric::TwoWayDownload => "Two-way download",
+            Metric::TwoWayUpload => "Two-way upload",
+            Metric::TwoWayLatency => "Latency during two-way",
         }
+    }
+
+    /// A throughput, shown in the chosen unit.
+    fn is_rate(self) -> bool {
+        matches!(
+            self,
+            Metric::Download | Metric::Upload | Metric::TwoWayDownload | Metric::TwoWayUpload
+        )
     }
 
     /// Higher is better (throughput) or lower is better.
     pub fn higher_is_better(self) -> bool {
-        matches!(self, Metric::Download | Metric::Upload)
+        self.is_rate()
     }
 
     pub fn value(self, s: &Summary) -> Option<f64> {
@@ -73,6 +90,9 @@ impl Metric {
             Metric::DownLoaded => s.down_loaded_latency_ms,
             Metric::UpLoaded => s.up_loaded_latency_ms,
             Metric::Loss => s.packet_loss_ratio,
+            Metric::TwoWayDownload => s.two_way_download_bps,
+            Metric::TwoWayUpload => s.two_way_upload_bps,
+            Metric::TwoWayLatency => s.two_way_latency_ms,
         }
     }
 
@@ -85,6 +105,9 @@ impl Metric {
             Metric::DownLoaded => d.down_loaded_latency_ms,
             Metric::UpLoaded => d.up_loaded_latency_ms,
             Metric::Loss => d.packet_loss_ratio,
+            Metric::TwoWayDownload => d.two_way_download_bps,
+            Metric::TwoWayUpload => d.two_way_upload_bps,
+            Metric::TwoWayLatency => d.two_way_latency_ms,
         }
     }
 
@@ -92,7 +115,7 @@ impl Metric {
     pub fn format(self, v: Option<f64>, unit: Unit) -> (String, &'static str) {
         let v = v.unwrap_or(f64::NAN);
         match self {
-            Metric::Download | Metric::Upload => format_rate(v, unit),
+            m if m.is_rate() => format_rate(v, unit),
             Metric::Loss if !v.is_finite() => (PLACEHOLDER.to_string(), ""),
             Metric::Loss => format_percent(v),
             _ => format_ms(v),
@@ -109,7 +132,7 @@ pub fn delta_text(metric: Metric, d: &Delta) -> Option<String> {
     let arrow = if d.abs > 0.0 { "↑" } else { "↓" };
     let sign = if d.abs > 0.0 { "+" } else { "\u{2212}" };
     let body = match metric {
-        Metric::Download | Metric::Upload => match d.ratio {
+        m if m.is_rate() => match d.ratio {
             // Small changes keep a decimal, so they never read "+0%".
             Some(r) if (r * 100.0).abs() < 1.0 => format!("{:.1}%", (r * 100.0).abs()),
             Some(r) => format!("{:.0}%", (r * 100.0).abs()),
@@ -650,5 +673,41 @@ mod tests {
         );
         assert_eq!(parse_target(None, None), None);
         assert_eq!(parse_target(Some(" "), Some("")), None);
+    }
+
+    #[test]
+    fn two_way_rows_only_when_measured() {
+        let s = Summary {
+            two_way_latency_ms: Some(38.0),
+            ..Default::default()
+        };
+        assert_eq!(Metric::TwoWayLatency.value(&s), Some(38.0));
+        assert_eq!(Metric::TwoWayDownload.value(&s), None);
+        assert_eq!(
+            Metric::ALL[7..]
+                .iter()
+                .map(|m| m.label())
+                .collect::<Vec<_>>(),
+            [
+                "Two-way download",
+                "Two-way upload",
+                "Latency during two-way"
+            ]
+        );
+        // Speeds: shown in the chosen unit, more is better. Delay: less is better.
+        assert_eq!(
+            Metric::TwoWayUpload.format(Some(210e6), Unit::Mbps),
+            ("210".into(), "Mbps")
+        );
+        assert!(Metric::TwoWayDownload.higher_is_better());
+        assert!(!Metric::TwoWayLatency.higher_is_better());
+        assert_eq!(
+            delta_text(
+                Metric::TwoWayDownload,
+                &delta(-170e6, Some(-0.5), Some(false))
+            )
+            .as_deref(),
+            Some("\u{2212}50% ↓")
+        );
     }
 }

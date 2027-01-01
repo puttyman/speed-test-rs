@@ -22,6 +22,7 @@ pub mod server_card;
 pub mod settings_drawer;
 pub mod stage;
 pub mod theme_toggle;
+pub mod two_way;
 pub mod units_toggle;
 pub mod verdict;
 

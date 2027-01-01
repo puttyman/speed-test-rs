@@ -193,6 +193,9 @@ pub const CSV_COLUMNS: &[&str] = &[
     "score_gaming",
     "score_rtc",
     "duration_ms",
+    "two_way_download_bps",
+    "two_way_upload_bps",
+    "two_way_latency_ms",
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -203,7 +206,13 @@ const RUN_COLUMNS: &str = "id, created_at, label, notes, transport, profile, str
      user_agent, device_id, device_name, tls, group_id, peers_max, overlap_ratio, download_bps, \
      upload_bps, latency_ms, jitter_ms, down_loaded_latency_ms, down_loaded_jitter_ms, \
      up_loaded_latency_ms, up_loaded_jitter_ms, packet_loss_ratio, score_streaming, \
-     score_gaming, score_rtc, duration_ms";
+     score_gaming, score_rtc, duration_ms, \
+     CAST(json_extract(detail_json, '$.summary.two_way_download_bps') AS REAL) \
+     AS two_way_download_bps, \
+     CAST(json_extract(detail_json, '$.summary.two_way_upload_bps') AS REAL) \
+     AS two_way_upload_bps, \
+     CAST(json_extract(detail_json, '$.summary.two_way_latency_ms') AS REAL) \
+     AS two_way_latency_ms";
 
 #[derive(Debug, FromRow)]
 struct RunRow {
@@ -235,6 +244,10 @@ struct RunRow {
     score_gaming: Option<String>,
     score_rtc: Option<String>,
     duration_ms: i64,
+    // Read from `detail_json`, so the two-way stage needs no columns of its own.
+    two_way_download_bps: Option<f64>,
+    two_way_upload_bps: Option<f64>,
+    two_way_latency_ms: Option<f64>,
 }
 
 impl RunRow {
@@ -271,6 +284,9 @@ impl RunRow {
                 up_loaded_latency_ms: self.up_loaded_latency_ms,
                 up_loaded_jitter_ms: self.up_loaded_jitter_ms,
                 packet_loss_ratio: self.packet_loss_ratio,
+                two_way_download_bps: self.two_way_download_bps,
+                two_way_upload_bps: self.two_way_upload_bps,
+                two_way_latency_ms: self.two_way_latency_ms,
                 // Not denormalised: only in `detail_json`.
                 ..Summary::default()
             },
@@ -1081,6 +1097,17 @@ fn summary_deltas(reference: &Summary, value: &Summary) -> SummaryDeltas {
             false,
         ),
         packet_loss_ratio: d(reference.packet_loss_ratio, value.packet_loss_ratio, false),
+        two_way_download_bps: d(
+            reference.two_way_download_bps,
+            value.two_way_download_bps,
+            true,
+        ),
+        two_way_upload_bps: d(reference.two_way_upload_bps, value.two_way_upload_bps, true),
+        two_way_latency_ms: d(
+            reference.two_way_latency_ms,
+            value.two_way_latency_ms,
+            false,
+        ),
     }
 }
 
@@ -1136,8 +1163,11 @@ fn csv_row(out: &mut String, r: &RunSummary) {
         class(r.scores.gaming),
         class(r.scores.rtc),
         r.duration_ms.to_string(),
+        num(s.two_way_download_bps),
+        num(s.two_way_upload_bps),
+        num(s.two_way_latency_ms),
     ];
-    const _: () = assert!(CSV_COLUMNS.len() == 28);
+    const _: () = assert!(CSV_COLUMNS.len() == 31);
     out.push_str(&cells.join(","));
     out.push_str("\r\n");
 }
@@ -1745,7 +1775,7 @@ mod tests {
         assert!(lines[1].starts_with(&format!("{},{},,,websocket,standard,4,", b.id, ts(2, 9, 0))));
         assert!(lines[2].contains(",\"Desk, wired\",\"'=HYPERLINK(\"\"x\"\")\",websocket,"));
         assert!(lines[2].contains(",192.168.1.5,,d1,d1 name,false,,0,0,940000000,470000000,"));
-        assert!(lines[2].ends_with(",18250"));
+        assert!(lines[2].ends_with(",18250,,,"));
         for line in &lines[1..] {
             // Every row has as many cells as the header (no commas in these values but the
             // quoted label).
@@ -1791,5 +1821,70 @@ mod tests {
         for bad in ["abc", "zz", "6869"] {
             assert!(Cursor::decode(bad).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn two_way_values_come_from_the_stored_result() {
+        let (storage, _dir) = temp_storage().await;
+        let mut with = sample_run(&ts(2, 9, 0), None, "d1", 940.0);
+        with.summary.two_way_download_bps = Some(340e6);
+        with.summary.two_way_upload_bps = Some(210e6);
+        with.summary.two_way_latency_ms = Some(38.0);
+        let without = sample_run(&ts(1, 9, 0), None, "d2", 300.0);
+        let mut slower = sample_run(&ts(1, 8, 0), None, "d3", 300.0);
+        slower.summary.two_way_download_bps = Some(170e6);
+        slower.summary.two_way_upload_bps = Some(420e6);
+        slower.summary.two_way_latency_ms = Some(19.0);
+        for run in [&with, &without, &slower] {
+            storage.insert_run(run, None, None).await.unwrap();
+        }
+        let values = |s: &Summary| {
+            (
+                s.two_way_download_bps,
+                s.two_way_upload_bps,
+                s.two_way_latency_ms,
+            )
+        };
+
+        let page = storage
+            .list_runs(&RunFilter::default(), 10, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            values(&page.runs[0].summary),
+            (Some(340e6), Some(210e6), Some(38.0))
+        );
+        assert_eq!(values(&page.runs[1].summary), (None, None, None));
+
+        let compared = storage
+            .compare(
+                &CompareTarget::Ids(vec![with.id, slower.id, without.id]),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            values(&compared.items[0].summary),
+            (Some(340e6), Some(210e6), Some(38.0))
+        );
+        let deltas = compared.items[1].deltas.unwrap();
+        let better = |d: Option<Delta>| d.map(|d| (d.abs, d.better));
+        assert_eq!(
+            better(deltas.two_way_download_bps),
+            Some((-170e6, Some(false)))
+        );
+        assert_eq!(better(deltas.two_way_upload_bps), Some((210e6, Some(true))));
+        assert_eq!(better(deltas.two_way_latency_ms), Some((-19.0, Some(true))));
+        assert_eq!(compared.items[2].deltas.unwrap().two_way_download_bps, None);
+
+        let csv = storage.export_csv().await.unwrap();
+        let lines: Vec<&str> = csv.split("\r\n").collect();
+        assert!(
+            lines[0].ends_with(
+                ",duration_ms,two_way_download_bps,two_way_upload_bps,two_way_latency_ms"
+            )
+        );
+        assert!(lines[1].ends_with(",18250,340000000,210000000,38"));
+        assert!(lines[2].ends_with(",18250,,,"));
     }
 }
