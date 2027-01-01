@@ -3,6 +3,7 @@ import {
   BASE,
   fetchRun,
   hydrated,
+  newDevice,
   recordCaptions,
   recordTexts,
   runToCompletion,
@@ -12,7 +13,7 @@ import {
   watchErrors,
 } from "./helpers";
 
-// The two-way speed test: download and upload at the same time (SPEC §5.3, §5.4). Every stage
+// The two-way speed test: download and upload at the same time (SPEC §5.3, §5.5). Every stage
 // lasts 2.5 s here, with the test-only `?timed_ms=` override.
 
 for (const transport of ["websocket", "http"]) {
@@ -123,6 +124,58 @@ test("after a quick test the card has no comparison", async ({ page }) => {
   await expect(card).not.toContainText("alone");
   await expect(page.locator(".stage-chart .section-shade")).toHaveCount(1);
   await expect(page.locator(".stage-chart .alone-line")).toHaveCount(0);
+});
+
+test("two devices test two-way together", async ({ browser }) => {
+  test.setTimeout(150_000);
+  const id = uid();
+  const host = await newDevice(browser, `Host ${id}`, `Lab ${id}`);
+  const guest = await newDevice(browser, `Guest ${id}`, `Den ${id}`);
+  await expect(host.page.locator(".device-card", { hasText: `Guest ${id}` })).toBeVisible();
+  await host.page.locator(".devices button", { hasText: "Test together" }).click();
+  await host.page.locator('label[for="two-way-lobby"]').click();
+  // The organizer's own setting stays off.
+  expect(await host.page.evaluate(() => localStorage.getItem("speedtest.two_way"))).not.toBe("1");
+  await guest.page.locator(".invite-join").click();
+  await expect(host.page.locator(".group-start")).toBeEnabled();
+  const notes = await recordTexts(host.page, ".lane-note");
+  const titles = await recordTexts(host.page, "h1");
+  await host.page.locator(".group-start").click();
+  for (const d of [host, guest]) {
+    const result = d.page.locator(".group-result");
+    await expect(result).toBeVisible({ timeout: 60_000 });
+    await expect(result.locator(".group-totals")).toContainText("Two-way download");
+    await expect(result.locator(".group-totals")).toContainText("Two-way upload");
+    const cells = result.locator('td[data-label="Two-way"]');
+    await expect(cells).toHaveCount(2);
+    for (const i of [0, 1]) await expect(cells.nth(i)).toHaveText(/↓ [\d.]+.*↑ [\d.]+.*ms/);
+    await expect(result.locator(".stacked-area .section-shade")).toHaveCount(2);
+    await expect(result.locator(".stacked-area .alone-line")).toHaveCount(2);
+    expect(d.errors).toEqual([]);
+  }
+  // While it ran: each device's share, and the total of both directions.
+  expect(await titles()).toContain("Total, both ways");
+  expect(await notes()).toContainEqual(expect.stringMatching(/^\d+%$/));
+  await host.ctx.close();
+  await guest.ctx.close();
+});
+
+test("the organizer's own setting goes into the invite", async ({ browser }) => {
+  test.setTimeout(60_000);
+  const id = uid();
+  const host = await newDevice(browser, `Host ${id}`, `Lab ${id}`);
+  const guest = await newDevice(browser, `Guest ${id}`, `Den ${id}`);
+  await host.page.locator('label[for="two-way-main"]').click();
+  await expect(host.page.locator(".device-card", { hasText: `Guest ${id}` })).toBeVisible();
+  await host.page.locator(".devices button", { hasText: "Test together" }).click();
+  await expect(host.page.locator("#two-way-lobby")).toBeChecked();
+  await expect(guest.page.locator(".hero-caption")).toContainText(
+    "3 s download, then 3 s upload, then 3 s both ways",
+  );
+  await host.page.locator("button", { hasText: "Cancel" }).first().click();
+  await expect(guest.page.locator(".invite-join")).toHaveCount(0);
+  await host.ctx.close();
+  await guest.ctx.close();
 });
 
 /** The "Two-way" card: what both directions did to each other. */

@@ -3,10 +3,13 @@
 //! edge drawn as a 2 px line, direct labels where a band is thick enough,
 //! plus a legend and a hover readout of every device and the total.
 
+use std::ops::Range;
+
 use leptos::html;
 use leptos::prelude::*;
 
 use super::scale::{Linear, line_path, rate_axis, tick_label, ticks_from_zero};
+use super::sections::{AloneMarks, Section, SectionMarks};
 use super::{ChartTooltip, Series, Tip, TipRow, ValuesTable, pointer_xy, use_width};
 use crate::model::units::format_rate;
 use crate::ui_state::use_ui_state;
@@ -73,6 +76,21 @@ pub fn stack(layers: &[Vec<(f64, f64)>]) -> (Vec<f64>, Vec<Vec<(f64, f64)>>) {
     (grid, bands)
 }
 
+/// The stretches of the time axis in which any band has data, each with one sample on both
+/// sides, so its shape comes down to the baseline.
+pub fn busy_runs(bands: &[Vec<(f64, f64)>]) -> Vec<Range<usize>> {
+    let n = bands.iter().map(Vec::len).min().unwrap_or(0);
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for i in (0..n).filter(|&i| bands.iter().any(|b| b[i].1 > b[i].0)) {
+        let (from, to) = (i.saturating_sub(1), (i + 2).min(n));
+        match out.last_mut() {
+            Some(run) if from < run.end => run.end = to,
+            _ => out.push(from..to),
+        }
+    }
+    out
+}
+
 /// Where each band's direct label goes: the anchor index and the band's
 /// mean lower/upper value over 60-90% of the time axis (`None` when empty).
 pub fn band_label_spots(bands: &[Vec<(f64, f64)>]) -> Vec<Option<(usize, f64, f64)>> {
@@ -116,7 +134,15 @@ pub fn StackedArea(
     /// The values table's summary line.
     #[prop(into)]
     table_summary: String,
+    /// The time axis (ms), when it is not the one of the layers: two charts that line up.
+    #[prop(optional_no_strip)]
+    range: Option<(f64, f64)>,
+    /// The parts of a test with a two-way stage. With them, nothing is drawn where no device
+    /// moves data.
+    #[prop(optional)]
+    sections: Vec<Section>,
 ) -> impl IntoView {
+    let sections = StoredValue::new(sections);
     let ui = use_ui_state();
     let node = NodeRef::<html::Div>::new();
     let width = use_width(node, 480.0);
@@ -132,11 +158,25 @@ pub fn StackedArea(
                 .last()
                 .map(|b| b.iter().map(|x| x.1).fold(0.0, f64::max))
                 .unwrap_or(0.0);
+            let max = sections.with_value(|s| {
+                s.iter()
+                    .flat_map(|s| &s.alone)
+                    .map(|a| a.bps)
+                    .fold(max, f64::max)
+            });
+            let runs = if sections.with_value(Vec::is_empty) {
+                std::iter::once(0..grid.len()).collect()
+            } else {
+                busy_runs(&bands)
+            };
             let (per, unit_label) = rate_axis(max, unit);
             let yt = ticks_from_zero(max / per, 4);
             let top = *yt.last().unwrap_or(&1.0);
-            let t0 = grid.first().copied().unwrap_or(0.0);
-            let t1 = grid.last().copied().unwrap_or(1.0).max(t0 + 1.0);
+            let (t0, t1) = range.unwrap_or_else(|| {
+                let t0 = grid.first().copied().unwrap_or(0.0);
+                (t0, grid.last().copied().unwrap_or(1.0))
+            });
+            let t1 = t1.max(t0 + 1.0);
             let secs = ticks_from_zero((t1 - t0) / 1000.0, ((w / 90.0) as usize).clamp(2, 8));
             StackGeo {
                 w,
@@ -149,8 +189,11 @@ pub fn StackedArea(
                     .map(|s| (t0 + s * 1000.0, format!("{} s", tick_label(s))))
                     .collect(),
                 unit_label,
+                per,
+                t0,
                 grid,
                 bands,
+                runs,
             }
         })
     });
@@ -197,7 +240,7 @@ pub fn StackedArea(
         set_tip.set(Some(Tip {
             x: g.x.map(g.grid[i]),
             y: M_TOP,
-            title: format!("{:.1} s", (g.grid[i] - g.grid[0]) / 1000.0),
+            title: format!("{:.1} s", (g.grid[i] - g.t0) / 1000.0),
             rows,
         }));
     };
@@ -210,7 +253,7 @@ pub fn StackedArea(
                 .iter()
                 .enumerate()
                 .map(|(i, t)| {
-                    let mut row = vec![format!("{:.1} s", (t - g.grid[0]) / 1000.0)];
+                    let mut row = vec![format!("{:.1} s", (t - g.t0) / 1000.0)];
                     let mut total = 0.0;
                     for (_, b) in layers.iter().zip(&g.bands) {
                         let v = b[i].1 - b[i].0;
@@ -260,6 +303,19 @@ pub fn StackedArea(
                 on:pointermove=on_move
                 on:pointerleave=move |_| set_tip.set(None)
             >
+                // The parts of the test, behind everything else
+                {move || {
+                    let g = geo.get();
+                    view! {
+                        <SectionMarks
+                            sections=sections.get_value()
+                            x=g.x
+                            top=M_TOP
+                            bottom=HEIGHT - M_BOTTOM
+                            label_y=M_TOP - 12.0
+                        />
+                    }
+                }}
                 {move || {
                     let g = geo.get();
                     g.y_ticks
@@ -301,8 +357,12 @@ pub fn StackedArea(
                     // bands too thin to hold text and labels that would collide.
                     let mut label_at: Vec<Option<(f64, f64)>> = Vec::new();
                     let mut last_y = f64::INFINITY;
-                    for spot in band_label_spots(&g.bands) {
+                    // In the last stretch with data.
+                    let last = g.runs.last().cloned().unwrap_or(0..0);
+                    let bands: Vec<_> = g.bands.iter().map(|b| b[last.clone()].to_vec()).collect();
+                    for spot in band_label_spots(&bands) {
                         let pos = spot.and_then(|(i, lo, hi)| {
+                            let i = i + last.start;
                             let px = g.y.map(lo) - g.y.map(hi);
                             let y = (g.y.map(lo) + g.y.map(hi)) / 2.0 + 4.0;
                             (px >= LABEL_MIN_PX && last_y - y >= 14.0)
@@ -318,31 +378,31 @@ pub fn StackedArea(
                         .zip(g.bands.iter())
                         .enumerate()
                         .map(|(bi, ((name, series), band))| {
-                            let upper: Vec<(f64, f64)> = g
-                                .grid
-                                .iter()
-                                .zip(band)
-                                .map(|(&t, &(_, hi))| (g.x.map(t), g.y.map(hi)))
-                                .collect();
-                            let lower: Vec<(f64, f64)> = g
-                                .grid
-                                .iter()
-                                .zip(band)
-                                .rev()
-                                .map(|(&t, &(lo, _))| (g.x.map(t), g.y.map(lo)))
-                                .collect();
-                            let mut d = line_path(&upper);
-                            for (x, y) in &lower {
-                                d.push_str(&format!("L{x:.1} {y:.1}"));
-                            }
-                            if !upper.is_empty() {
-                                d.push('Z');
+                            // Every stretch is a shape of its own.
+                            let (mut fill, mut line) = (String::new(), String::new());
+                            for run in &g.runs {
+                                let edge = |pick: fn(&(f64, f64)) -> f64| {
+                                    g.grid[run.clone()]
+                                        .iter()
+                                        .zip(&band[run.clone()])
+                                        .map(|(&t, v)| (g.x.map(t), g.y.map(pick(v))))
+                                        .collect::<Vec<_>>()
+                                };
+                                let upper = line_path(&edge(|v| v.1));
+                                fill.push_str(&upper);
+                                for (x, y) in edge(|v| v.0).iter().rev() {
+                                    fill.push_str(&format!("L{x:.1} {y:.1}"));
+                                }
+                                if !upper.is_empty() {
+                                    fill.push('Z');
+                                }
+                                line.push_str(&upper);
                             }
                             let label = label_at.get(bi).copied().flatten();
                             view! {
                                 <g class=format!("stack-band {}", series.class())>
-                                    <path class="band-fill" d=d></path>
-                                    <path class="line" d=line_path(&upper)></path>
+                                    <path class="band-fill" d=fill></path>
+                                    <path class="line" d=line></path>
                                     {label
                                         .map(|(x, y)| {
                                             view! {
@@ -355,6 +415,11 @@ pub fn StackedArea(
                             }
                         })
                         .collect_view()
+                }}
+                // The total alone, in front of the bands
+                {move || {
+                    let g = geo.get();
+                    view! { <AloneMarks sections=sections.get_value() x=g.x y=g.y per=g.per/> }
                 }}
                 <line
                     class="baseline"
@@ -388,8 +453,14 @@ struct StackGeo {
     y_ticks: Vec<(f64, String)>,
     x_ticks: Vec<(f64, String)>,
     unit_label: &'static str,
+    /// bps per unit of the y axis.
+    per: f64,
+    /// Start of the time axis.
+    t0: f64,
     grid: Vec<f64>,
     bands: Vec<Vec<(f64, f64)>>,
+    /// The parts of `grid` that are drawn.
+    runs: Vec<Range<usize>>,
 }
 
 #[cfg(test)]
@@ -426,5 +497,30 @@ mod tests {
         assert_eq!(grid, vec![0.0, 100.0, 200.0]);
         assert_eq!(bands[0], vec![(0.0, 10.0), (0.0, 10.0), (0.0, 10.0)]);
         assert_eq!(bands[1], vec![(10.0, 10.0), (10.0, 15.0), (10.0, 17.0)]);
+    }
+
+    #[test]
+    fn nothing_is_drawn_where_no_device_moves_data() {
+        let runs = |bands: &[Vec<(f64, f64)>]| {
+            busy_runs(bands)
+                .into_iter()
+                .map(|r| (r.start, r.end))
+                .collect::<Vec<_>>()
+        };
+        // One sample at each edge, so the shape comes down to the baseline.
+        let band = |v: &[f64]| v.iter().map(|x| (0.0, *x)).collect::<Vec<_>>();
+        assert_eq!(
+            runs(&[band(&[0.0, 5.0, 5.0, 0.0, 0.0, 0.0, 7.0, 7.0])]),
+            [(0, 4), (5, 8)]
+        );
+        // Busy means any device: the second one fills the first one's gap.
+        let gap = band(&[5.0, 0.0, 0.0, 0.0, 5.0]);
+        let filled = vec![(5.0, 5.0), (0.0, 2.0), (0.0, 2.0), (0.0, 2.0), (5.0, 5.0)];
+        assert_eq!(runs(std::slice::from_ref(&gap)), [(0, 2), (3, 5)]);
+        assert_eq!(runs(&[gap, filled]), [(0, 5)]);
+        // Runs one empty sample apart are one.
+        assert_eq!(runs(&[band(&[5.0, 0.0, 5.0])]), [(0, 3)]);
+        assert!(runs(&[band(&[0.0, 0.0])]).is_empty());
+        assert!(runs(&[]).is_empty());
     }
 }
