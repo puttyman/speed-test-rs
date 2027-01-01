@@ -13,8 +13,8 @@ use futures_util::SinkExt;
 use futures_util::stream::{SplitSink, StreamExt};
 use speed_test_rs::model::profile::Profile;
 use speed_test_rs::model::protocol::{
-    ClientMsg, DeviceInfo, DeviceKind, ErrorCode, GroupState, Peer, PeerState, Phase, Role,
-    ServerMsg,
+    ClientMsg, DeviceInfo, DeviceKind, ErrorCode, GroupState, PROTOCOL_VERSION, Peer, PeerState,
+    Phase, Role, ServerMsg,
 };
 use speed_test_rs::model::result::{GroupResult, RunResult};
 use speed_test_rs::server::config::{Config, ServeArgs};
@@ -95,6 +95,7 @@ impl Server {
             role,
             device,
             auth: None,
+            protocol_version: Some(PROTOCOL_VERSION),
         };
         ws.send(Message::text(hello.to_json())).await.unwrap();
         loop {
@@ -494,12 +495,18 @@ async fn presence_disabled() {
         "no presence frames"
     );
     for msg in [
-        ClientMsg::GroupCreate { direction_ms: None },
+        ClientMsg::GroupCreate {
+            direction_ms: None,
+            two_way: None,
+        },
         ClientMsg::GroupJoin {
             group: Uuid::new_v4(),
         },
         ClientMsg::GroupLeave,
-        ClientMsg::GroupStart { direction_ms: None },
+        ClientMsg::GroupStart {
+            direction_ms: None,
+            two_way: None,
+        },
     ] {
         a.send(&msg).await;
         let (code, message) = a.error().await;
@@ -523,19 +530,28 @@ async fn host_leaving_cancels_and_errors() {
         .await;
     assert_eq!(guest.error().await.0, ErrorCode::NotFound);
     guest
-        .send(&ClientMsg::GroupStart { direction_ms: None })
+        .send(&ClientMsg::GroupStart {
+            direction_ms: None,
+            two_way: None,
+        })
         .await;
     assert_eq!(guest.error().await.0, ErrorCode::NotFound);
 
-    host.send(&ClientMsg::GroupCreate { direction_ms: None })
-        .await;
+    host.send(&ClientMsg::GroupCreate {
+        direction_ms: None,
+        two_way: None,
+    })
+    .await;
     let (group, h, members) = host.update(GroupState::Forming).await;
     assert_eq!(h, host.session);
     assert_eq!(names(&members), ["Host"]);
     assert!(members[0].is_you);
     // Alone: can't start.
-    host.send(&ClientMsg::GroupStart { direction_ms: None })
-        .await;
+    host.send(&ClientMsg::GroupStart {
+        direction_ms: None,
+        two_way: None,
+    })
+    .await;
     assert_eq!(host.error().await.0, ErrorCode::Conflict);
 
     let invited = guest
@@ -558,7 +574,10 @@ async fn host_leaving_cancels_and_errors() {
 
     // Only the host may start.
     guest
-        .send(&ClientMsg::GroupStart { direction_ms: None })
+        .send(&ClientMsg::GroupStart {
+            direction_ms: None,
+            two_way: None,
+        })
         .await;
     let (code, _) = guest.error().await;
     assert_eq!(code, ErrorCode::Conflict);
@@ -582,6 +601,7 @@ async fn host_picks_the_group_length() {
     // A custom length at creation: the invite and every update carry it.
     host.send(&ClientMsg::GroupCreate {
         direction_ms: Some(3000),
+        two_way: None,
     })
     .await;
     let length = |m: &ServerMsg| match m {
@@ -619,8 +639,11 @@ async fn host_picks_the_group_length() {
     assert_eq!(joined, Some(3000));
 
     // The plan uses it (no override at start).
-    host.send(&ClientMsg::GroupStart { direction_ms: None })
-        .await;
+    host.send(&ClientMsg::GroupStart {
+        direction_ms: None,
+        two_way: None,
+    })
+    .await;
     for cl in [&mut host, &mut guest] {
         let plan = cl
             .wait_for(Duration::from_secs(1), |m| match m {
@@ -636,6 +659,7 @@ async fn host_picks_the_group_length() {
     // Too long a length is clamped to 5 min; `GroupStart` can replace it.
     host.send(&ClientMsg::GroupCreate {
         direction_ms: Some(3_600_000),
+        two_way: None,
     })
     .await;
     let (group, clamped) = host
@@ -670,6 +694,7 @@ async fn host_picks_the_group_length() {
     .await;
     host.send(&ClientMsg::GroupStart {
         direction_ms: Some(2500),
+        two_way: None,
     })
     .await;
     let plan = guest
@@ -700,8 +725,11 @@ async fn invited_devices_hear_that_a_group_is_gone() {
     let mut idle = server.client("Idle").await;
 
     // Cancelled before anyone joined.
-    host.send(&ClientMsg::GroupCreate { direction_ms: None })
-        .await;
+    host.send(&ClientMsg::GroupCreate {
+        direction_ms: None,
+        two_way: None,
+    })
+    .await;
     let (first, _, _) = host.update(GroupState::Forming).await;
     host.send(&ClientMsg::GroupLeave).await;
     for cl in [&mut guest, &mut idle] {
@@ -709,8 +737,11 @@ async fn invited_devices_hear_that_a_group_is_gone() {
     }
 
     // Started without one of the invited devices.
-    host.send(&ClientMsg::GroupCreate { direction_ms: None })
-        .await;
+    host.send(&ClientMsg::GroupCreate {
+        direction_ms: None,
+        two_way: None,
+    })
+    .await;
     let (second, _, _) = host.update(GroupState::Forming).await;
     guest.send(&ClientMsg::GroupJoin { group: second }).await;
     host.wait_for(Duration::from_secs(2), |m| match m {
@@ -718,8 +749,11 @@ async fn invited_devices_hear_that_a_group_is_gone() {
         _ => None,
     })
     .await;
-    host.send(&ClientMsg::GroupStart { direction_ms: None })
-        .await;
+    host.send(&ClientMsg::GroupStart {
+        direction_ms: None,
+        two_way: None,
+    })
+    .await;
     assert_eq!(idle.update(GroupState::Starting).await.0, second);
 }
 
@@ -730,7 +764,11 @@ async fn group_test_measures_concurrent_transfers() {
     let mut b = server.client("Bravo").await;
     let mut c = server.client("Charlie").await;
 
-    a.send(&ClientMsg::GroupCreate { direction_ms: None }).await;
+    a.send(&ClientMsg::GroupCreate {
+        direction_ms: None,
+        two_way: None,
+    })
+    .await;
     let (group, _, _) = a.update(GroupState::Forming).await;
     for cl in [&mut b, &mut c] {
         cl.wait_for(Duration::from_secs(1), |m| {
@@ -744,7 +782,11 @@ async fn group_test_measures_concurrent_transfers() {
         _ => None,
     })
     .await;
-    a.send(&ClientMsg::GroupStart { direction_ms: None }).await;
+    a.send(&ClientMsg::GroupStart {
+        direction_ms: None,
+        two_way: None,
+    })
+    .await;
     let mut starts = Vec::new();
     for cl in [&mut a, &mut b, &mut c] {
         let (at, start) = cl

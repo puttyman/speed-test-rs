@@ -275,6 +275,7 @@ impl Groups {
                         members,
                         state: g.state,
                         direction_ms: Some(g.direction_ms),
+                        two_way: None,
                     },
                 )
             })
@@ -384,6 +385,7 @@ impl Groups {
             group: id,
             host: self.device_name(host),
             direction_ms: Some(direction_ms),
+            two_way: None,
         };
         for (session, tx) in self.inner.registry.control_senders() {
             if session != host {

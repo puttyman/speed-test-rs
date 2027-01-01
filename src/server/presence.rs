@@ -251,6 +251,7 @@ mod tests {
             phase: None,
             label: None,
             hidden,
+            protocol: crate::model::protocol::PROTOCOL_VERSION,
             control_sockets: control,
             data_sockets: 0,
             probe_sockets: 0,

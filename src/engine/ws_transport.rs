@@ -11,7 +11,7 @@ use super::js::{EngineError, Result, now, sleep, timeout};
 use super::socket::Socket;
 use super::util::{CHUNK_BYTES, MAX_BUFFERED_BYTES, split_bytes, ws_url};
 use super::{Sample, UploadBuffer};
-use crate::model::protocol::{ClientMsg, Limits, Role, ServerMsg};
+use crate::model::protocol::{ClientMsg, Limits, PROTOCOL_VERSION, Role, ServerMsg};
 
 const CONNECT_TIMEOUT_MS: u32 = 5000;
 const PING_TIMEOUT_MS: u32 = 10_000;
@@ -38,6 +38,7 @@ pub async fn open(
         role,
         device,
         auth,
+        protocol_version: Some(PROTOCOL_VERSION),
     };
     Socket::connect(&ws_url(origin, path), &hello, CONNECT_TIMEOUT_MS).await
 }

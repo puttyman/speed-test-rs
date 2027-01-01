@@ -74,8 +74,10 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// WebSocket Ping interval on control sockets.
 pub const CONTROL_PING_INTERVAL: Duration = Duration::from_secs(10);
-/// Data sockets allowed per session (`streams`, SPEC §5.5).
+/// Streams a client may use in each direction (advertised as `max_streams`, SPEC §5.5).
 pub const MAX_STREAMS: u8 = 8;
+/// Data sockets allowed per session: [`MAX_STREAMS`] for each direction of a two-way stage.
+pub const MAX_DATA_SOCKETS: usize = 2 * MAX_STREAMS as usize;
 
 // Close codes (RFC 6455 §7.4.1).
 const CLOSE_NORMAL: u16 = 1000;
@@ -157,7 +159,7 @@ impl MeasureState {
             max_streams: MAX_STREAMS,
             max_concurrent_sessions: u32::try_from(config.max_sessions).unwrap_or(u32::MAX),
         };
-        let sessions = SessionRegistry::new(config.max_sessions, usize::from(MAX_STREAMS));
+        let sessions = SessionRegistry::new(config.max_sessions, MAX_DATA_SOCKETS);
         if sessions.start_sampler().is_none() {
             tracing::warn!("no Tokio runtime: live session rates are disabled");
         }
@@ -253,6 +255,8 @@ fn truncate(s: &str, max: usize) -> String {
 struct Hello {
     session: Uuid,
     device: Option<DeviceInfo>,
+    /// The page's protocol version (1 when it sent none).
+    protocol: u32,
 }
 
 /// Waits for `Hello`, checks the role and the token. On failure the socket has been sent
@@ -278,6 +282,7 @@ async fn handshake(socket: &mut WebSocket, config: &Config, role: Role) -> Optio
         role: hello_role,
         device,
         auth,
+        protocol_version,
     }) = msg
     else {
         reject(
@@ -304,7 +309,11 @@ async fn handshake(socket: &mut WebSocket, config: &Config, role: Role) -> Optio
         reject(socket, ErrorCode::BadRequest, &message, CLOSE_PROTOCOL).await;
         return None;
     }
-    Some(Hello { session, device })
+    Some(Hello {
+        session,
+        device,
+        protocol: protocol_version.unwrap_or(1),
+    })
 }
 
 fn welcome(state: &AppState) -> ServerMsg {
@@ -674,6 +683,10 @@ async fn control_socket(mut socket: WebSocket, state: AppState, peer_ip: Option<
         Ok(g) => g,
         Err(r) => return reject(&mut socket, r.code, &r.message, close_code_for(r.code)).await,
     };
+    state
+        .measure
+        .sessions
+        .set_protocol(hello.session, hello.protocol);
     if send_msg(&mut socket, &welcome(&state)).await.is_err() {
         return;
     }
@@ -804,7 +817,10 @@ impl ControlCtx<'_> {
                 sdp_mid,
                 sdp_m_line_index,
             } => self.rtc_ice(candidate, sdp_mid, sdp_m_line_index).await,
-            ClientMsg::GroupCreate { direction_ms } => {
+            ClientMsg::GroupCreate {
+                direction_ms,
+                two_way: _,
+            } => {
                 if let Err(e) = self.state.groups.create(id, direction_ms) {
                     self.reply(e.to_msg()).await;
                 }
@@ -819,7 +835,10 @@ impl ControlCtx<'_> {
                     self.reply(e.to_msg()).await;
                 }
             }
-            ClientMsg::GroupStart { direction_ms } => {
+            ClientMsg::GroupStart {
+                direction_ms,
+                two_way: _,
+            } => {
                 let ctx = StartContext {
                     storage: self.state.storage.clone(),
                     client_ip: self.peer_ip,

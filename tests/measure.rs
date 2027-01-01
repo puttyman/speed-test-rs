@@ -103,6 +103,7 @@ impl Server {
                 role,
                 device,
                 auth: auth.map(str::to_owned),
+                protocol_version: Some(PROTOCOL_VERSION),
             },
         )
         .await;
@@ -377,6 +378,66 @@ async fn upload_exact_bytes() {
     assert_eq!(snap.bytes_received, 3_100_001);
 }
 
+/// Eight streams in each direction (the two-way stage), and no more.
+#[tokio::test]
+async fn sixteen_data_connections_per_device() {
+    let server = Server::start(Opts::default()).await;
+    let session = Uuid::new_v4();
+    let mut open = Vec::new();
+    for _ in 0..16 {
+        open.push(server.open(Role::Data, session).await);
+    }
+    let (_ws, reply) = server.hello_as("/ws/data", session, Role::Data, None).await;
+    assert!(
+        matches!(
+            reply,
+            ServerMsg::Error {
+                code: ErrorCode::LimitExceeded,
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+}
+
+#[tokio::test]
+async fn one_device_downloads_and_uploads_at_once() {
+    const BYTES: usize = 32 * 1024 * 1024;
+    let server = Server::start(Opts::default()).await;
+    let session = Uuid::new_v4();
+    let mut down = server.open(Role::Data, session).await;
+    let mut up = server.open(Role::Data, session).await;
+    let download = async {
+        let start = Instant::now();
+        send(
+            &mut down,
+            &ClientMsg::Download {
+                id: 1,
+                bytes: BYTES as u64,
+            },
+        )
+        .await;
+        // A slow reader, so the download outlasts the upload.
+        let (got, _) = read_download(&mut down, 1, Some(Duration::from_millis(5))).await;
+        assert_eq!(got, BYTES as u64);
+        (start, Instant::now())
+    };
+    let upload = async {
+        let start = Instant::now();
+        let done = upload(&mut up, 2, BYTES).await;
+        assert!(
+            matches!(done, ServerMsg::UploadDone { id: 2, bytes, .. } if bytes == BYTES as u64),
+            "{done:?}"
+        );
+        (start, Instant::now())
+    };
+    let (d, u) = tokio::join!(download, upload);
+    assert!(
+        u.0 < d.1 && d.0 < u.1 && u.1 < d.1,
+        "the upload ran while the download did"
+    );
+}
+
 #[tokio::test]
 async fn max_bytes_enforced() {
     let server = Server::start(Opts {
@@ -593,9 +654,23 @@ async fn control_messages() {
     send(&mut ws, &ClientMsg::RtcOffer { sdp: "v=0".into() }).await;
     let msg = expect_error(&mut ws, ErrorCode::NotFound).await;
     assert_eq!(msg, "packet loss test unavailable");
-    send(&mut ws, &ClientMsg::GroupCreate { direction_ms: None }).await;
+    send(
+        &mut ws,
+        &ClientMsg::GroupCreate {
+            direction_ms: None,
+            two_way: None,
+        },
+    )
+    .await;
     assert!(matches!(recv(&mut ws).await, ServerMsg::GroupUpdate { .. }));
-    send(&mut ws, &ClientMsg::GroupStart { direction_ms: None }).await;
+    send(
+        &mut ws,
+        &ClientMsg::GroupStart {
+            direction_ms: None,
+            two_way: None,
+        },
+    )
+    .await;
     expect_error(&mut ws, ErrorCode::Conflict).await;
     send(&mut ws, &ClientMsg::Ping { seq: 1 }).await;
     expect_error(&mut ws, ErrorCode::BadRequest).await;

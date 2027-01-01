@@ -190,7 +190,10 @@ impl PresenceHandle {
     /// "Test together": creates a group with this device as host.
     /// Creates a group of `direction_ms` each way (`None` = the server default).
     pub fn create_group(&self, direction_ms: Option<u32>) -> bool {
-        self.0.send(&ClientMsg::GroupCreate { direction_ms })
+        self.0.send(&ClientMsg::GroupCreate {
+            direction_ms,
+            two_way: None,
+        })
     }
 
     pub fn join_group(&self, group: Uuid) -> bool {
@@ -204,7 +207,10 @@ impl PresenceHandle {
     /// Host only: starts the group test (the server answers with `GroupStart`).
     /// `direction_ms` replaces the group's length when given.
     pub fn start_group(&self, direction_ms: Option<u32>) -> bool {
-        self.0.send(&ClientMsg::GroupStart { direction_ms })
+        self.0.send(&ClientMsg::GroupStart {
+            direction_ms,
+            two_way: None,
+        })
     }
 
     /// Engine options for a run of this device: same origin, auth, device and
@@ -254,6 +260,7 @@ fn event_of(msg: ServerMsg) -> Option<PresenceEvent> {
             group,
             host,
             direction_ms,
+            two_way: _,
         } => PresenceEvent::GroupInvite {
             group,
             host,
@@ -265,6 +272,7 @@ fn event_of(msg: ServerMsg) -> Option<PresenceEvent> {
             members,
             state,
             direction_ms,
+            two_way: _,
         } => PresenceEvent::GroupUpdate {
             group,
             host,
