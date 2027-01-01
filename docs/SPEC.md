@@ -188,10 +188,11 @@ cap is reached, the remaining transfers are skipped and marked `skipped` in the 
 Packet loss still runs: it's short and bounded by its own timeouts. **Timed steps** (below and
 §5.11) are exempt too: they end on their own schedule, so a 5 min timed test runs in full.
 
-**Profiles**: `quick` (latency, then downloads and uploads up to 1 MB, about 5 s; no packet
-loss), `standard` (default), `extended` (standard plus 4 parallel streams for the transfers
-of 50 MB and up), `timed` (below) and `concurrent` (group tests, §5.11). Profiles are defined
-as data in `model::profile`, so a custom JSON sequence can be passed through the API.
+**Profiles** (any of them can end with the two-way stage below): `quick` (latency, then
+downloads and uploads up to 1 MB, about 5 s; no packet loss), `standard` (default), `extended`
+(standard plus 4 parallel streams for the transfers of 50 MB and up), `timed` (below) and
+`concurrent` (group tests, §5.11). Profiles are defined as data in `model::profile`, so a custom
+JSON sequence can be passed through the API.
 
 **Timed profile** (`Profile::timed(direction_ms)`, the **Timed** test length in the settings,
 §7.8): instead of a size ramp, the link is kept busy for a fixed time, to find the sustained
@@ -221,6 +222,36 @@ and **average** (§6.3):
 
 Size-based runs leave both `None`: their requests have gaps between them, so neither would
 mean the same thing.
+
+**Two-way stage** (`Step::TimedTwoWay { duration_ms }`, phase `two_way`): download and upload
+**at the same time**, as when a file loads while a video is being sent. It is off by default and
+runs only when the **Two-way speed test** switch is on (§7.8), or the host's switch in a group
+test (§5.11). `Profile::with_two_way` adds it as the **last** step of any profile; the profile
+keeps its name.
+
+| Profile | Length of the stage |
+|---|---|
+| `quick` | 5 s |
+| `standard`, `extended` | 10 s |
+| `timed`, `concurrent` | `direction_ms`, like each direction alone (`concurrent` puts its usual pause before it) |
+
+- **Separate connections** for each direction (§5.5). Each direction runs the timed loop above;
+  both loops start together. Like other timed steps, the stage is exempt from the time cap.
+- The **first request** in each direction is sized from the one-way speed just measured
+  (`first_two_way_bytes`: what the link moves in 0.25 s), so that slow links also finish several
+  requests.
+- **Speed** = p90 of the requests, as for one direction, so "alone" and "two-way" compare like
+  with like. Requests that started in the first second (at most a fifth of the stage) don't
+  count, because the other direction was still getting up to speed; if none is left, all count.
+- **Nothing of the stage enters the ordinary numbers**: download, upload, peak, average, latency
+  under load and the scores are the same with and without it.
+- **Comparable or not** (`RunResult::two_way_comparable`): `quick` only sends small requests, so
+  its one-way speed can read too low on a fast link, and HTTP mode with more than 2 streams uses
+  fewer of them in the stage. In both cases the UI shows the two-way speeds without "alone"
+  values or a percentage.
+- **When it goes wrong**, only the stage fails (`two_way.status: failed`), and the run is saved
+  with its ordinary results. The stage is cut off **3 s** after its scheduled end; a direction
+  that finished no request by then has no two-way speed.
 
 ### 5.4 Latency and jitter (idle)
 
@@ -257,6 +288,15 @@ The **data WebSocket** carries one request at a time:
   each request across them. The sample's duration runs from the first byte on any socket to the
   last byte on all sockets.
 - **Reported bandwidth** = 90th percentile (p90) of the valid samples, separately for each direction.
+- **Two-way stage** (§5.3): each direction has data sockets of its own, as many as the run's
+  one-way transfers used at most. Sockets that are still open are used again, and the missing
+  ones are opened just before the stage (during the pause in a group test): the server closes a
+  socket that receives nothing for 30 s, so they can't be opened at the start of a long run.
+- The server accepts **16 data sockets** per session. The advertised `max_streams` (8) is the
+  limit for **one direction**.
+- **Upload timing in the two-way stage**: `upload_done` has to wait behind the download, so the
+  round trip that is taken off an upload's time is the median measured **during the stage**
+  (`stage_rtt`), not the idle one. Uploads would read too slow otherwise.
 
 ### 5.6 Loaded latency (bufferbloat)
 
@@ -270,6 +310,8 @@ The **data WebSocket** carries one request at a time:
   - **Download-loaded latency and jitter**, and **upload-loaded latency and jitter**, using the
     same reducers as §5.4.
   - **Loaded latency increase** = `max(down_loaded, up_loaded) − idle_latency`. This feeds the AIM scores.
+  - **Two-way latency and jitter**, from probes sent while both directions of the two-way stage
+    are busy. They are shown on their own and don't feed the scores.
 
 ### 5.7 Packet loss over WebRTC
 
@@ -302,6 +344,8 @@ HTTP:
   (`responseStart` → `responseEnd` for downloads, `requestStart` → `responseStart` minus server
   time for uploads).
 - Loaded latency in HTTP mode uses `GET /api/__down?bytes=0` probes.
+- The two-way stage uses at most **2 streams** for each direction: browsers open about six
+  HTTP/1.1 connections to one server, and the probes need one.
 - Packet loss always uses WebRTC, whichever transport is selected.
 
 Each run records its transport, so the history page can compare WebSocket and HTTP runs.
@@ -372,11 +416,18 @@ speed.
    3. 2 s pause
    4. upload for 10 s
    5. packet loss, optional
+   6. with the host's **two-way** switch on: another pause, then both directions at once for 10 s
 
    10 s is the default (`--group-test-seconds`). The host's length is sent as
    `direction_ms` in `GroupCreate` (and may be changed with `GroupStart`); the server clamps
    it to **2 s – 5 min** (`Profile::concurrent_for`; plans under 10 s use 1 s of latency and a
-   0.5 s pause), so a client can't hold the link longer than that.
+   0.5 s pause), so a client can't hold the link longer than that. The two-way switch works the
+   same way (`two_way` in both messages). It starts from the host's own setting and doesn't
+   change it; the other members' settings don't count.
+
+   A page that was loaded from a server before 0.4.0 can't read a plan with a two-way stage. It
+   is told to reload when it tries to join one, and a start with such a page in the group is
+   refused with the names of the devices to reload (both by the `protocol_version` in `Hello`).
 5. **The server computes the results** from its own byte counters over the common window:
    - per-device throughput (the average over the window after its first second) and **peak**
      (the best 1 s, from the 250 ms counter samples)
@@ -384,6 +435,8 @@ speed.
    - **each device's share**
    - **fairness**, using Jain's index `(Σx)² / (n·Σx²)`: 1.0 means a perfectly even split
    - per-device loaded latency (from that device's probes)
+   - for a two-way stage, each device's speed in both directions over that stage's window, and
+     the two totals. Shares and fairness stay those of the one-way windows.
 6. A device that drops out mid-test is marked `incomplete`, and the aggregate covers the
    devices that finished the window.
 
@@ -423,13 +476,15 @@ All JSON messages are tagged by `"t"`. They are defined once as `#[serde(tag = "
 
 ```rust
 enum ClientMsg {
-    Hello { session: Uuid, role: Role, device: Option<DeviceInfo> }, // device on the control socket
+    Hello { session: Uuid, role: Role, device: Option<DeviceInfo>,  // device on the control socket
+            protocol_version: Option<u32> },                      // missing = 1
     Status { phase: Option<Phase>, label: Option<String> },       // presence updates
     SetHidden { hidden: bool },
-    GroupCreate { direction_ms: Option<u32> },                    // length each way, 2–300 s
+    GroupCreate { direction_ms: Option<u32>,                      // length each way, 2–300 s
+                  two_way: Option<bool> },                        // end with a two-way stage
     GroupJoin { group: Uuid },
     GroupLeave,
-    GroupStart { direction_ms: Option<u32> },                     // host only; replaces the length
+    GroupStart { direction_ms: Option<u32>, two_way: Option<bool> }, // host only; replace the choices
     Ping { seq: u32 },
     Download { id: u32, bytes: u64 },
     Upload { id: u32, bytes: u64 },
@@ -438,15 +493,16 @@ enum ClientMsg {
     Abort,
 }
 enum ServerMsg {
-    Welcome { server_version: String, server_name: String, limits: Limits },
+    Welcome { server_version: String, server_name: String, protocol_version: u32, limits: Limits },
     Pong { seq: u32 },
     DownloadDone { id: u32, server_ms: f64 },
     UploadDone { id: u32, bytes: u64, server_ms: f64 },
     RtcAnswer { sdp: String },
     Ice { candidate: String },
     Peers { peers: Vec<Peer>, hidden_active: u32 },  // full snapshot, ≤ 4 Hz
-    GroupInvite { group: Uuid, host: String, direction_ms: Option<u32> },
-    GroupUpdate { group: Uuid, members: Vec<Peer>, state: GroupState, direction_ms: Option<u32> },
+    GroupInvite { group: Uuid, host: String, direction_ms: Option<u32>, two_way: Option<bool> },
+    GroupUpdate { group: Uuid, members: Vec<Peer>, state: GroupState, direction_ms: Option<u32>,
+                  two_way: Option<bool> },
     GroupStart { group: Uuid, starts_in_ms: u32, plan: Profile },
     GroupResult { group: Uuid, result: GroupResult },
     Error { code: ErrorCode, message: String },
@@ -456,11 +512,14 @@ enum ServerMsg {
 
 The `direction_ms` fields are optional and omitted when absent, so older clients and servers
 (`{"t":"group_create"}`, `{"t":"group_start"}`, an invite without a length) still interoperate:
-the server then uses `--group-test-seconds`.
+the server then uses `--group-test-seconds`. `two_way` is left out when it is off.
+
+`PROTOCOL_VERSION` is **2** since 0.4.0 (the two-way stage). Every socket's `Hello` carries the
+page's version, so the server knows which pages are older than itself (§5.11).
 
 **Server limits**, advertised in `Welcome` and enforced:
 - `max_bytes_per_request` (default 2 GB)
-- `max_streams` (8)
+- `max_streams` (8) for each direction, so 16 data sockets per session
 - `max_concurrent_sessions` (default **16**). Concurrency is a feature (§5.11), so this is
   only a resource guard. Beyond it, the server returns `Error{code:Busy}` and the UI shows
   "Server busy: 16 tests are already running".
@@ -504,6 +563,8 @@ RunResult {
     packet_loss_ratio?,      // None = unavailable
     download_peak_bps?, download_avg_bps?,   // timed runs only (§5.3)
     upload_peak_bps?,   upload_avg_bps?,
+    two_way_download_bps?, two_way_upload_bps?,   // runs with a two-way stage only (§5.3)
+    two_way_latency_ms?,   two_way_jitter_ms?,
   },
   scores: { streaming?, gaming?, rtc? : { points, class } },
   points: {
@@ -516,6 +577,7 @@ RunResult {
     upload_series:   [{ t_ms, bps }],
   },
   phases: [{ kind, bytes?, count, status: done|skipped|failed, duration_ms? }],
+  two_way?: { status: done|skipped|failed, start_ms, end_ms },  // since the run started
   duration_ms,
 }
 ```
@@ -579,10 +641,10 @@ Motion shows the test's progress and direction. The rules:
 
 | Element | Behavior |
 |---|---|
-| **Stream** (signature visual) | A canvas between the server and each device on the test page. The stream is as thick as the data is fast, and data takes 1.5 s to cross, so a dip starts at one end and travels to the other. Download flows from the server, upload to it, tinted with the series color; several devices leave the server stacked into one trunk, whose thickness is the total, in their device colors. Latency probes are waves on the line, one per probe. The packet loss test sends rows of dots, and lost packets fall out in red. Idle state: one dot wanders between the two ends. |
+| **Stream** (signature visual) | A canvas between the server and each device on the test page. The stream is as thick as the data is fast, and data takes 1.5 s to cross, so a dip starts at one end and travels to the other. Download flows from the server, upload to it, tinted with the series color; several devices leave the server stacked into one trunk, whose thickness is the total, in their device colors. In the two-way stage each device has two streams, one above the other. Latency probes are waves on the line, one per probe. The packet loss test sends rows of dots, and lost packets fall out in red. Idle state: one dot wanders between the two ends. |
 | **Number count-up** | The hero number tweens to each new value with a spring (`--ease-spring`, about 400 ms). It never jumps. Tabular numerals keep the width stable. |
 | **Live throughput chart** | When the run finishes, the stream settles into an area chart of the whole run in the same place. Payload-size changes are marked with thin ticks. |
-| **Phase strip** | One cell per phase (Latency, Download, Upload, Packet loss). The active cell's top edge fills like a progress bar, and the result drops into the cell when the phase is done. Phases the profile skips say so. |
+| **Phase strip** | One cell per phase (Latency, Download, Upload, Packet loss, and Two-way when it is part of the run). The active cell's top edge fills like a progress bar, and the result drops into the cell when the phase is done. Phases the profile skips say so. |
 | **Result reveal** | When the run finishes, the quality badges flip in and the detail charts draw their lines. |
 | **Page transitions** | The View Transitions API is used for navigation between test, history, compare and run pages, with the hero number morphing into its history row. It does nothing in browsers without support. |
 | **Micro-interactions** | Button press scale, hover lift on cards, and a pulsing ring on the Start button while idle |
@@ -608,7 +670,15 @@ crossfades are immediate, and view transitions are turned off.
   - the **Start / Stop / Test again** pill button and the label field (§7.7)
   - the **stage**: the server, the streams (§7.3) and one row per device in the test
   - the **phase strip** (§7.3), which keeps the results: latency with jitter, download and
-    upload with latency under load (or peak and average for timed runs), packet loss
+    upload with latency under load (or peak and average for timed runs), packet loss, and for
+    two-way runs both speeds with the latency during that stage
+- **Two-way card**, only after a run with a two-way stage: one sentence ("Download slowed by 43%,
+  upload by 60%"), each speed alone → two-way, and the delay idle → two-way. A direction that
+  reaches at least 90% of its speed alone "kept its speed". Without a fair comparison (§5.3) it
+  gives the two-way values only.
+- **Throughput chart with a two-way stage**: both lines lie over the same time in a shaded,
+  named section, with a dashed line at each speed alone ("600 alone"). The tooltip and the
+  values table give both directions there. Charts of other runs look as before.
 - **Network quality**: Video streaming, Online gaming and Video calls, each with a status badge
   that shows the class name as text and the measurement behind it ("Room for 37 4K streams at
   25 Mbps each").
@@ -658,6 +728,9 @@ help?" by comparing labels instead of reading individual runs.
   label's last 5 runs.
 - Filters: label, device, date range.
 - Inline label rename. Delete. Export (CSV / JSON).
+- A run with a two-way stage has a "Two-way" tag with both speeds. The CSV has the columns
+  `two_way_download_bps`, `two_way_upload_bps` and `two_way_latency_ms` at the end, after the
+  columns of earlier versions.
 
 **Compare** (`/compare`):
 - Pick **2–4 runs or labels** from history. A label stands for the median of its last 5 runs.
@@ -665,6 +738,7 @@ help?" by comparing labels instead of reading individual runs.
   "−8 ms ↓"), using status colors for better and worse.
 - Overlaid charts (throughput dot plots, latency box plots) with one series color per selection.
 - The best value per metric is highlighted.
+- Two-way download, upload and latency get rows when at least one of the compared items has them.
 - Shareable through the URL (`/compare?labels=Bedroom,Office` or `?ids=…`).
 
 ### 7.8 Pages
@@ -675,7 +749,7 @@ help?" by comparing labels instead of reading individual runs.
 | `/history` | §7.7 |
 | `/compare` | §7.7 |
 | `/runs/{id}` | A read-only result page with the same layout as the finished test page. Shareable. |
-| Settings drawer | Transport (WebSocket/HTTP), **test length**, profile, parallel streams, units, theme, reduced motion, device name |
+| Settings drawer | Transport (WebSocket/HTTP), **test length**, profile, parallel streams, **two-way speed test**, units, theme, reduced motion, device name |
 
 **Test length** (stored per device, `speedtest.test_length` / `speedtest.timed_ms`):
 **Automatic** (default) runs the size-based profile chosen below it (Quick / Standard /
@@ -683,6 +757,11 @@ Extended). **Timed** replaces the profile choice with a **Duration** slider (10 
 snapping to 10, 15, 20, 30, 45 s, 1, 2, 3, 4, 5 min; a native range input, so arrow keys,
 Page Up/Down, Home and End work, and the value is announced as text, e.g. "1 min") and a line
 such as "Download 30 s, then upload 30 s". It runs the `timed` profile (§5.3).
+
+**Two-way speed test** (stored per device, `speedtest.two_way`; off by default) adds the
+two-way stage (§5.3) to every run started on this device. The same switch is under the Start
+button and in the settings, with a line that says how much time it adds. The Timed line then
+reads "Download 30 s, then upload 30 s, then both 30 s".
 
 During a timed step the hero caption counts down ("Download · 23 s left") behind a small
 countdown ring, and the phase strip fills with the elapsed time. After a timed run the
@@ -738,6 +817,11 @@ read "Profile: Timed · 1 min each way".
   plus the server default when it isn't one); members see "10 s download, then 10 s upload" in
   the lobby and in the invite. The group result table shows each device's average with its
   **peak** under it.
+- **Two-way in a group**: next to the length, the host has the two-way switch. The invite and the
+  lobby then say "10 s download, then 10 s upload, then 10 s both ways". The result adds the
+  totals "Two-way download" and "Two-way upload" and a **Two-way** column with each device's two
+  speeds and its latency during that stage. Both stacked charts share one time axis, with the
+  three sections named and a dashed line at the total speed alone.
 - **Before a solo test** while others are active, the hero says who is testing and offers
   **Start when free** (the test then starts by itself) or **Test anyway** (§5.11). Results that
   overlapped carry a "Shared network" badge.
@@ -803,6 +887,10 @@ CREATE INDEX runs_device     ON runs(device_id, created_at DESC);
 
 - Summary columns are denormalized so the history and compare queries stay fast. The full
   detail lives in `detail_json`.
+- The **two-way values** have no columns. The list, compare and CSV queries read them from
+  `detail_json` (`json_extract`), because a migration would stop anyone from going back to
+  0.3.x. For the same reason the stage has its own `two_way` field and isn't listed in `phases`:
+  0.3.x ignores an unknown field but can't read an unknown phase.
 - **Retention**: `SPEEDTEST_RETENTION_DAYS` (default unset, meaning keep forever). A daily task
   prunes older runs.
 - `SPEEDTEST_HISTORY=false` turns persistence off entirely, giving a stateless, Cloudflare-like mode.
@@ -1040,6 +1128,7 @@ plainly: the test measures the slowest hop between the browser and the server.
 | UI and motion | Visual regression screenshots (light, dark, 360 px, reduced motion). Checks that the animation stays off the measurement path: a `quick` run with particles on and off gives results within 5%. | Playwright |
 | PWA | Manifest is valid, service worker registers over HTTPS (mkcert certificate in CI), the app shell loads offline, and `/api` and `/ws` requests are never served from cache | Playwright |
 | Multi-device | Simulated clients (tokio-tungstenite) for presence fan-out, group lifecycle, server byte-counter rates, fairness math (unit), overlap flagging; Playwright with 3 browser contexts for the panel and group flow | `cargo test --features ssr` + Playwright |
+| Two-way | The stage in every profile, its numbers and that it leaves the others alone (unit); one client that downloads and uploads on separate sockets, the 17th data socket refused, two-way groups and pages that are too old (integration); `two-way.spec.ts`: both directions overlap in time over WebSocket and HTTP, the switches, strip, graph and card, a group of two, and a proxy that stands in for a slow link with one budget for both directions, a refused connection and Stop (`slow-link.ts`) | `cargo test --features ssr` + Playwright |
 | Labels and history | First-run default label, last-label prefill, auto-save, chip selection, rename, compare deltas | Playwright + server integration |
 | Accuracy | Run behind `tc netem` / `tc tbf` in a test container (e.g. 100 Mbit, 20 ms delay, 1% loss) and assert results within ±10% | A CI job (Linux runner, privileged) or a manual script |
 | Binary smoke test | For each release target that can run on a CI runner (linux x86_64/arm64, macOS, Windows): copy the binary **alone** into an empty temp directory, start it, and check that `/`, `/api/health`, `/pkg/speed-test-rs.wasm` (`application/wasm`) and the CSS all return 200. Then run `healthcheck`. This catches missing embedded assets. | CI matrix |

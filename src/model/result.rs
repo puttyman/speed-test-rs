@@ -69,7 +69,7 @@ pub struct Summary {
     pub download_avg_bps: Option<f64>,
     pub upload_peak_bps: Option<f64>,
     pub upload_avg_bps: Option<f64>,
-    /// The optional two-way stage (SPEC §5.4): speeds and delay while both directions were
+    /// The optional two-way stage (SPEC §5.3): speeds and delay while both directions were
     /// busy. `None` without the stage, or when it failed. No other value includes them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub two_way_download_bps: Option<f64>,
