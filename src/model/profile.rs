@@ -64,6 +64,9 @@ pub enum Step {
     TimedUpload { duration_ms: u32 },
     /// Do nothing for a fixed time.
     Pause { duration_ms: u32 },
+    /// Continuous download and upload at the same time, on separate connections, for a
+    /// fixed time ("Two-way speed test"). Always the last step; see [`Profile::with_two_way`].
+    TimedTwoWay { duration_ms: u32 },
 }
 
 fn is_false(b: &bool) -> bool {
@@ -111,10 +114,17 @@ impl Step {
             Step::Upload { .. } | Step::TimedUpload { .. } => Phase::Upload,
             Step::PacketLoss { .. } => Phase::PacketLoss,
             Step::Pause { .. } => Phase::Pause,
+            Step::TimedTwoWay { .. } => Phase::TwoWay,
         }
     }
 
-    /// Transfer direction, for download and upload steps (sized or timed).
+    /// Whether this step moves data: a download, an upload (sized or timed), or both.
+    pub fn is_transfer(&self) -> bool {
+        self.direction().is_some() || matches!(self, Step::TimedTwoWay { .. })
+    }
+
+    /// Transfer direction, for download and upload steps (sized or timed). `None` for
+    /// [`TimedTwoWay`](Step::TimedTwoWay), which has both.
     pub fn direction(&self) -> Option<Direction> {
         match self {
             Step::Download { .. } | Step::TimedDownload { .. } => Some(Direction::Download),
@@ -146,7 +156,8 @@ impl Step {
             Step::TimedLatency { duration_ms }
             | Step::TimedDownload { duration_ms }
             | Step::TimedUpload { duration_ms }
-            | Step::Pause { duration_ms } => Some(*duration_ms),
+            | Step::Pause { duration_ms }
+            | Step::TimedTwoWay { duration_ms } => Some(*duration_ms),
             _ => None,
         }
     }
@@ -334,6 +345,39 @@ impl Profile {
             Step::TimedDownload { duration_ms } => Some(*duration_ms),
             _ => None,
         })
+    }
+
+    /// Length of the two-way stage [`with_two_way`](Self::with_two_way) adds: as long as
+    /// each direction of a timed or group plan, 5 s for `quick`, else 10 s.
+    pub fn two_way_ms(&self) -> u32 {
+        if self.name == "quick" {
+            return 5_000;
+        }
+        self.timed_direction_ms().unwrap_or(10_000)
+    }
+
+    /// Whether the profile has the two-way stage.
+    pub fn has_two_way(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|s| matches!(s, Step::TimedTwoWay { .. }))
+    }
+
+    /// Adds the two-way stage as the last step; nothing else changes. A plan with a pause
+    /// between its directions (`concurrent`) pauses as long before this stage.
+    pub fn with_two_way(mut self) -> Self {
+        if self.has_two_way() {
+            return self;
+        }
+        let duration_ms = self.two_way_ms();
+        let pause = self
+            .steps
+            .iter()
+            .find(|s| matches!(s, Step::Pause { .. }))
+            .cloned();
+        self.steps.extend(pause);
+        self.steps.push(Step::TimedTwoWay { duration_ms });
+        self
     }
 
     /// The time-based group profile (SPEC §5.11): 3 s idle latency, 10 s
@@ -1130,5 +1174,66 @@ mod tests {
         assert!(r.next_step(5000.0).is_none());
         assert!(r.is_finished());
         assert_eq!(r.status(1), Some(PhaseStatus::Skipped));
+    }
+
+    #[test]
+    fn two_way_comes_last_and_changes_nothing_else() {
+        for (p, ms) in [
+            (Profile::quick(), 5_000),
+            (Profile::standard(), 10_000),
+            (Profile::extended(), 10_000),
+            (Profile::timed(30_000), 30_000),
+            (Profile::timed_unclamped(2_500), 2_500),
+        ] {
+            let with = p.clone().with_two_way();
+            assert_eq!(with.name, p.name);
+            assert_eq!(with.steps[..p.steps.len()], p.steps[..]);
+            assert_eq!(
+                with.steps[p.steps.len()..],
+                [Step::TimedTwoWay { duration_ms: ms }]
+            );
+            assert!(!p.has_two_way() && with.has_two_way());
+            assert_eq!(
+                with.clone().with_two_way(),
+                with,
+                "adding it twice changes nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn a_group_pauses_before_two_way() {
+        for (direction, pause) in [(10_000, 2_000), (4_000, 500)] {
+            let p = Profile::concurrent_for(direction).with_two_way();
+            assert_eq!(
+                p.steps[4..],
+                [
+                    Step::Pause { duration_ms: pause },
+                    Step::TimedTwoWay {
+                        duration_ms: direction
+                    }
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn two_way_step_basics() {
+        let s = Step::TimedTwoWay { duration_ms: 5_000 };
+        assert_eq!(
+            serde_json::to_string(&s).unwrap(),
+            r#"{"type":"timed_two_way","duration_ms":5000}"#
+        );
+        assert_eq!(
+            (s.phase(), s.direction(), s.duration_ms()),
+            (Phase::TwoWay, None, Some(5_000))
+        );
+        assert!(s.is_transfer() && !Step::default_packet_loss().is_transfer());
+        // The 60 s cap never cuts it.
+        let p = Profile::standard().with_two_way();
+        let mut ramp = RampState::new(&p, &Config::default());
+        assert_eq!(ramp.next_step(61_000.0).unwrap().0, 19); // packet loss
+        ramp.complete_step(19, PhaseStatus::Done);
+        assert_eq!(ramp.next_step(62_000.0).unwrap().0, 20);
     }
 }

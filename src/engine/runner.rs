@@ -368,6 +368,7 @@ impl Run<'_> {
                 }
                 Ok(PhaseStatus::Done)
             }
+            Step::TimedTwoWay { .. } => Ok(PhaseStatus::Skipped),
         }
     }
 

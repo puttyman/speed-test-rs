@@ -62,6 +62,9 @@ pub enum Phase {
     PacketLoss,
     /// A deliberate gap between phases (group `concurrent` profile).
     Pause,
+    /// Download and upload at the same time (the optional last stage, SPEC §5.3). Never in
+    /// the stored `phases`: versions before 0.4.0 can't read it.
+    TwoWay,
 }
 
 /// What a peer is doing right now.

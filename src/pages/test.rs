@@ -92,6 +92,7 @@ pub fn step_label(step: &Step) -> String {
         Step::TimedDownload { duration_ms } => format!("Download · {}", secs(duration_ms)),
         Step::TimedUpload { duration_ms } => format!("Upload · {}", secs(duration_ms)),
         Step::Pause { duration_ms } => format!("Pause · {}", secs(duration_ms)),
+        Step::TimedTwoWay { duration_ms } => format!("Two-way · {}", secs(duration_ms)),
     }
 }
 
@@ -1568,6 +1569,12 @@ mod tests {
         assert_eq!(
             step_label(&Step::Pause { duration_ms: 2500 }),
             "Pause · 2.5 s"
+        );
+        assert_eq!(
+            step_label(&Step::TimedTwoWay {
+                duration_ms: 10_000
+            }),
+            "Two-way · 10 s"
         );
         assert_eq!(
             step_label(&Step::TimedDownload {

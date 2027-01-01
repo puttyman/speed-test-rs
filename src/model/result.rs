@@ -317,11 +317,13 @@ impl RunResult {
 }
 
 impl RampState {
-    /// One record per step; steps without a status count as skipped.
+    /// One record per step; steps without a status count as skipped. The two-way stage has
+    /// its own field in the result: versions before 0.4.0 can't read a run with its phase.
     pub fn phase_records(&self) -> Vec<PhaseRecord> {
         self.steps()
             .iter()
             .enumerate()
+            .filter(|(_, s)| s.phase() != Phase::TwoWay)
             .map(|(i, s)| PhaseRecord::from_step(s, self.status(i).unwrap_or(PhaseStatus::Skipped)))
             .collect()
     }
@@ -922,6 +924,16 @@ mod tests {
         assert_eq!(recs[1].count, 20);
         assert_eq!(recs[1].status, PhaseStatus::Skipped);
         assert_eq!(recs[2].bytes, Some(100_000));
+    }
+
+    #[test]
+    fn stored_phases_leave_out_two_way() {
+        let p = Profile::quick().with_two_way();
+        let mut ramp = RampState::new(&p, &Config::default());
+        ramp.skip_remaining();
+        let records = ramp.phase_records();
+        assert_eq!(records.len(), p.steps.len() - 1);
+        assert!(records.iter().all(|r| r.kind != Phase::TwoWay));
     }
 
     fn sample_run() -> RunResult {
