@@ -44,8 +44,8 @@ use super::http_transport::HttpTransport;
 use super::js::{AbortFlag, EngineError, Result, location_origin, now, sleep, window};
 use super::loaded_latency::{live_loop, probe_loop};
 use super::util::{
-    MAX_BUFFERED_BYTES, TIMED_FIRST_BYTES, next_timed_size, stage_readings, two_way_share,
-    two_way_streams, upload_duration_ms,
+    MAX_BUFFERED_BYTES, TIMED_FIRST_BYTES, confirmed_reading, next_timed_size, stage_readings,
+    two_way_share, two_way_streams, upload_duration_ms,
 };
 use super::ws_transport::{WsTransport, open};
 use super::{
@@ -529,7 +529,8 @@ impl Run<'_> {
 
     /// The live meter of `dir`; never finishes.
     async fn live(&self, dir: Direction) {
-        live_loop(&self.link, dir, self.t0, &self.measurements, self.emit).await;
+        let reading = || (now() - self.t0, self.link.progress(dir));
+        live_loop(dir, &reading, &self.measurements, self.emit).await;
     }
 
     /// Latency probes while a transfer runs; finishes only when the probe channel fails.
@@ -654,10 +655,15 @@ impl Run<'_> {
                         transfer_elapsed_ms,
                     });
                 };
+                let sent_before = self.link.progress(Direction::Upload);
+                let upload = || {
+                    let (t, start) = (now() - self.t0, begin - self.t0);
+                    confirmed_reading(t, start, sent_before, confirmed.borrow().last())
+                };
                 let side = async {
                     join3(
                         self.live(Direction::Download),
-                        self.live(Direction::Upload),
+                        live_loop(Direction::Upload, &upload, &self.measurements, self.emit),
                         self.probes(&record),
                     )
                     .await;

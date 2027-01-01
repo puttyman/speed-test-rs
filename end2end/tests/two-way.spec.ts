@@ -1,4 +1,4 @@
-import { test, expect, type Locator, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 import {
   BASE,
   fetchRun,
@@ -13,7 +13,7 @@ import {
   uid,
   watchErrors,
 } from "./helpers";
-import { slowLink } from "./slow-link";
+import { test } from "./slow-link";
 
 // The two-way speed test: download and upload at the same time (SPEC §5.3, §5.5). Every stage
 // lasts 2.5 s here, with the test-only `?timed_ms=` override.
@@ -180,12 +180,13 @@ test("the organizer's own setting goes into the invite", async ({ browser }) => 
   await guest.ctx.close();
 });
 
-test("a slow link still gives both speeds, on time", async ({ page }) => {
+test("a slow link still gives both speeds, on time", async ({ page, slowLink }) => {
   test.setTimeout(120_000);
   const link = await slowLink();
   const label = `Slow ${uid()}`;
   await setupTwoWay(page, label, "websocket", link.url);
   link.limit(8);
+  const live = await recordTexts(page, ".hero-pair");
   await runToCompletion(page);
   const run = await fetchRun(page, label);
   expect(run.two_way.status).toBe("done");
@@ -197,11 +198,21 @@ test("a slow link still gives both speeds, on time", async ({ page }) => {
   }
   // Nor do both together: that is what moved at the same time.
   expect(down + up).toBeLessThan(8e6 * 1.3);
-  await link.close();
+  // Nor do the live numbers and the graph: the browser takes in uploads long before they have
+  // passed the link.
+  const shown = (await live()).flatMap((text) => [...text.matchAll(/([\d.]+)\s*([MG])bps/g)]);
+  expect(shown.length).toBeGreaterThan(4);
+  for (const [text, value, unit] of shown)
+    expect(Number(value) * (unit === "G" ? 1000 : 1), text).toBeLessThan(16);
+  const points = [...run.points.download_series, ...run.points.upload_series].filter(
+    (p: { t_ms: number }) => p.t_ms > run.two_way.start_ms,
+  );
+  expect(points.length).toBeGreaterThan(8);
+  for (const p of points) expect(p.bps).toBeLessThan(16e6);
 });
 
 for (const transport of ["websocket", "http"] as const) {
-  test(`a wired link keeps its speed in both directions (${transport})`, async ({ page }) => {
+  test(`a wired link keeps its speed in both directions (${transport})`, async ({ page, slowLink }) => {
     test.setTimeout(120_000);
     const link = await slowLink({ wired: true });
     const label = `Wired ${uid()}`;
@@ -213,11 +224,10 @@ for (const transport of ["websocket", "http"] as const) {
     const { summary } = await fetchRun(page, label);
     expect(summary.two_way_download_bps).toBeGreaterThan(40e6 * 0.85);
     expect(summary.two_way_upload_bps).toBeGreaterThan(40e6 * 0.85);
-    await link.close();
   });
 }
 
-test("a refused extra connection keeps the ordinary result", async ({ page }) => {
+test("a refused extra connection keeps the ordinary result", async ({ page, slowLink }) => {
   test.setTimeout(120_000);
   const link = await slowLink({ maxDataSockets: 1 });
   const label = `Refused ${uid()}`;
@@ -230,10 +240,9 @@ test("a refused extra connection keeps the ordinary result", async ({ page }) =>
   expect(run.two_way.status).toBe("failed");
   expect(run.summary.download_bps).toBeGreaterThan(0);
   expect(run.summary.two_way_download_bps).toBeUndefined();
-  await link.close();
 });
 
-test("connections that break during the stage keep the ordinary result", async ({ page }) => {
+test("connections that break during the stage keep the ordinary result", async ({ page, slowLink }) => {
   test.setTimeout(120_000);
   const link = await slowLink();
   const label = `Broken ${uid()}`;
@@ -252,11 +261,10 @@ test("connections that break during the stage keep the ordinary result", async (
   expect(run.summary.upload_bps).toBeGreaterThan(0);
   expect(run.summary.two_way_download_bps).toBeUndefined();
   expect(run.summary.two_way_upload_bps).toBeUndefined();
-  await link.close();
 });
 
 for (const transport of ["websocket", "http"] as const) {
-  test(`uploads stay within the server's size limit (${transport})`, async ({ page }) => {
+  test(`uploads stay within the server's size limit (${transport})`, async ({ page, slowLink }) => {
     test.setTimeout(120_000);
     const maxBytes = 200_000;
     const link = await slowLink({ wired: true, maxBytes });
@@ -278,11 +286,10 @@ for (const transport of ["websocket", "http"] as const) {
     expect((await fetchRun(page, label)).two_way.status).toBe("done");
     expect(sizes.length).toBeGreaterThan(10);
     expect(Math.max(...sizes)).toBeLessThanOrEqual(maxBytes);
-    await link.close();
   });
 }
 
-test("Stop works during the two-way stage", async ({ page }) => {
+test("Stop works during the two-way stage", async ({ page, slowLink }) => {
   test.setTimeout(120_000);
   const link = await slowLink();
   const label = `Stop ${uid()}`;
@@ -296,7 +303,6 @@ test("Stop works during the two-way stage", async ({ page }) => {
   expect(list.runs).toEqual([]);
   // The next test runs through.
   await runToCompletion(page);
-  await link.close();
 });
 
 /** The "Two-way" card: what both directions did to each other. */

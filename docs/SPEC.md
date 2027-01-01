@@ -248,7 +248,7 @@ keeps its name.
 - **Speed** = bytes moved per time, after the first second (at most a fifth of the stage), in which
   the other direction is still getting up to speed. Downloads count what has arrived; uploads
   count what **the server has confirmed**, because a browser counts data as sent when it has only
-  reached a buffer.
+  reached a buffer. The live upload speed and the graph of the stage use the same confirmations.
 - This is not the p90 of the requests, as for one direction (§5.5). On a shared link the requests
   of one direction wait while the other runs, and each direction has its best moments at other
   times, so two p90s add up to far more than the link carries (370 Mbps on a 300 Mbps link,
@@ -266,7 +266,7 @@ keeps its name.
   fewer of them in the stage. In both cases the UI shows the two-way speeds without "alone"
   values or a percentage.
 - **When it goes wrong**, only the stage fails (`two_way.status: failed`), and the run is saved
-  with its ordinary results. The stage waits up to **3 s** longer for a direction that hasn't
+  with its ordinary results. In a group test, a device whose stage failed has no two-way speed. The stage waits up to **3 s** longer for a direction that hasn't
   finished a single request; if it still hasn't, it has no two-way speed.
 
 ### 5.4 Latency and jitter (idle)

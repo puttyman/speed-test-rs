@@ -967,7 +967,8 @@ async fn two_way_group_measures_both_directions_at_once() {
     let mut a = server.client("Alpha").await;
     let mut b = server.client("Bravo").await;
     let mut c = server.client("Charlie").await;
-    let group = form(&mut a, &mut [&mut b, &mut c], Some(true)).await;
+    let mut d = server.client("Delta").await;
+    let group = form(&mut a, &mut [&mut b, &mut c, &mut d], Some(true)).await;
     a.send(&ClientMsg::GroupStart {
         direction_ms: None,
         two_way: None,
@@ -988,10 +989,11 @@ async fn two_way_group_measures_both_directions_at_once() {
         (a.session, "Alpha"),
         (b.session, "Bravo"),
         (b.session, "Bravo"),
+        (d.session, "Delta"),
     ] {
         ws.push(server.open(Role::Data, session, name, None).await);
     }
-    let [ad, au, bd, bu] = &mut ws[..] else {
+    let [ad, au, bd, bu, dd] = &mut ws[..] else {
         unreachable!()
     };
     // Charlie leaves in the middle of the stage.
@@ -1004,6 +1006,8 @@ async fn two_way_group_measures_both_directions_at_once() {
         paced(au, false, 250_000, from, to),
         paced(bd, true, 1_000_000, from, to),
         paced(bu, false, 500_000, from, to),
+        // Delta's connections break in the middle of the stage.
+        paced(dd, true, 1_000_000, from, from + Duration::from_secs(2)),
         leave,
     );
     let mut run = minimal_run("concurrent", 14_000, 0);
@@ -1011,6 +1015,13 @@ async fn two_way_group_measures_both_directions_at_once() {
     for s in [a.session, b.session] {
         post_run(&server, Some(s), &run).await;
     }
+    run.two_way = Some(TwoWayRecord {
+        status: PhaseStatus::Failed,
+        start_ms: 10_000,
+        end_ms: 12_000,
+    });
+    run.summary.two_way_latency_ms = None;
+    post_run(&server, Some(d.session), &run).await;
     let result = a.result(group).await;
     let near = |v: Option<f64>, want: f64| {
         assert!((v.unwrap() - want).abs() / want < 0.2, "{v:?} vs {want}");
@@ -1028,6 +1039,8 @@ async fn two_way_group_measures_both_directions_at_once() {
     near(member("Bravo").two_way_upload_bps, 40e6);
     assert_eq!(member("Alpha").two_way_latency_ms, Some(38.0));
     assert!(member("Charlie").incomplete);
+    // Not the average of what Delta moved before its stage failed.
+    assert_eq!(member("Delta").two_way_download_bps, None);
     near(result.aggregate_two_way_download_bps, 120e6);
     near(result.aggregate_two_way_upload_bps, 60e6);
     assert_eq!(

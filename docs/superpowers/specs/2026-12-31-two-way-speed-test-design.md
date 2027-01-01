@@ -192,8 +192,9 @@ The owner chose this from a mockup (example numbers):
 - Length **(my call)**: 5 s for Quick, 10 s for Standard and Extended. For Timed and Test
   together it equals the chosen length for each direction. In a group, the same pause that
   separates download and upload comes first.
-- Both directions start together. Each runs the existing timed loop: back-to-back requests,
-  sized to finish when the stage does. The existing small pings run alongside.
+- Both directions start together, run without a pause and are cut off at the end of the stage.
+  *(Changed while building; the first plan was the existing timed loop, whose pauses between
+  requests made wired links look slower.)* The existing small pings run alongside.
 - The first request in each direction is sized from the one-way speed just measured (about a
   quarter of a second's worth), not the fixed 1 MB the loop uses today. Slow links then finish
   enough requests in time.

@@ -176,6 +176,27 @@ pub fn two_way_share(one_way_bps: Option<f64>, streams: u8, max: u64) -> u64 {
     (all / u64::from(streams.max(1))).clamp(TIMED_MIN_BYTES.min(max), max.max(1))
 }
 
+/// Without a confirmation for this long, an upload counts as stalled. Shorter than
+/// [`SERIES_GAP_MS`](crate::model::result::SERIES_GAP_MS), so that the graph shows it as 0.
+const CONFIRM_SILENCE_MS: f64 = 900.0;
+
+/// A reading (time, bytes) of the upload counter in a stage that started at `start_ms` with
+/// `before` bytes, from the last confirmation of the server.
+///
+/// The browser's own counter would be wrong: it takes in data long before it has passed a slow
+/// link, so the live speed would start far too high and then drop to 0. The reading is as old as
+/// the confirmation, because what has arrived since isn't known until the next one.
+pub fn confirmed_reading(
+    now_ms: f64,
+    start_ms: f64,
+    before: u64,
+    last: Option<&ProgressSample>,
+) -> (f64, u64) {
+    let (t, bytes) = last.map_or((start_ms, 0), |r| (r.t_ms, r.bytes));
+    let silent = now_ms - t >= CONFIRM_SILENCE_MS;
+    (if silent { now_ms } else { t }, before + bytes)
+}
+
 /// The bytes a server has confirmed during a stage (`start_ms` to `stop_ms`), as readings of a
 /// counter that starts at 0. Empty when nothing was confirmed.
 ///
@@ -367,6 +388,21 @@ mod tests {
         for unknown in [None, Some(0.0), Some(f64::NAN)] {
             assert_eq!(two_way_share(unknown, 2, max), 500_000);
         }
+    }
+
+    #[test]
+    fn a_confirmed_reading_is_as_old_as_the_confirmation() {
+        let last = ProgressSample {
+            t_ms: 2_000.0,
+            bytes: 9,
+        };
+        let read = |now_ms| confirmed_reading(now_ms, 1_000.0, 5, Some(&last));
+        assert_eq!(read(2_050.0), (2_000.0, 14));
+        assert_eq!(read(2_899.0), (2_000.0, 14));
+        // The upload has stalled: the time counts.
+        assert_eq!(read(2_900.0), (2_900.0, 14));
+        // Nothing confirmed yet: the start of the stage.
+        assert_eq!(confirmed_reading(1_300.0, 1_000.0, 5, None), (1_000.0, 5));
     }
 
     #[test]

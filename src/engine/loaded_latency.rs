@@ -33,25 +33,26 @@ pub async fn probe_loop(
     }
 }
 
-/// Emits [`EngineEvent::Live`] every [`LIVE_INTERVAL_MS`] from the link's
-/// cumulative byte counter, and records each reading (time since `t0`) in
+/// Emits [`EngineEvent::Live`] every [`LIVE_INTERVAL_MS`] from `reading`, the cumulative byte
+/// counter with its time since the run started, and records each new reading in
 /// `measurements` for the throughput series and the timed peak/average.
 /// Never returns.
 pub async fn live_loop(
-    link: &Link,
     direction: Direction,
-    t0: f64,
+    reading: &dyn Fn() -> (f64, u64),
     measurements: &RefCell<Measurements>,
     emit: &dyn Fn(EngineEvent),
 ) {
     let mut meter = LiveMeter::new();
+    let mut last = f64::NEG_INFINITY;
     loop {
-        let (t, bytes) = (now(), link.progress(direction));
-        measurements
-            .borrow_mut()
-            .push_progress(direction, t - t0, bytes);
-        if let Some(bps) = meter.push(t, bytes) {
-            emit(EngineEvent::Live { direction, bps });
+        let (t, bytes) = reading();
+        if t > last {
+            last = t;
+            measurements.borrow_mut().push_progress(direction, t, bytes);
+            if let Some(bps) = meter.push(t, bytes) {
+                emit(EngineEvent::Live { direction, bps });
+            }
         }
         sleep(LIVE_INTERVAL_MS).await;
     }

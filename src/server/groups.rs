@@ -66,10 +66,10 @@ use super::config::Config;
 use super::presence::{UNKNOWN_DEVICE, peer_of};
 use super::sessions::{SAMPLE_INTERVAL, Session, SessionRegistry};
 use super::storage::Storage;
-use crate::components::verdict::join_names;
 use crate::model::profile::{PhaseStatus, Profile, Step};
 use crate::model::protocol::{ErrorCode, GroupState, Peer, ServerMsg};
 use crate::model::result::{GroupMemberInput, GroupResult, RateSample, RunResult, TwoWayRecord};
+use crate::model::units::join_names;
 
 /// Countdown between `GroupStart` and the start of the plan.
 pub const COUNTDOWN_MS: u32 = 3000;
@@ -142,12 +142,14 @@ fn err(code: ErrorCode, message: impl Into<Cow<'static, str>>) -> GroupError {
     }
 }
 
-/// Latency under load, reported by a member's posted run.
+/// What only the device itself knows, reported by a member's posted run.
 #[derive(Debug, Clone, Copy, Default)]
 struct Report {
     down_loaded_latency_ms: Option<f64>,
     up_loaded_latency_ms: Option<f64>,
     two_way_latency_ms: Option<f64>,
+    /// Its two-way stage broke off.
+    two_way_failed: bool,
 }
 
 struct Group {
@@ -620,6 +622,7 @@ impl Groups {
             down_loaded_latency_ms: run.summary.down_loaded_latency_ms,
             up_loaded_latency_ms: run.summary.up_loaded_latency_ms,
             two_way_latency_ms: run.summary.two_way_latency_ms,
+            two_way_failed: run.two_way.is_some_and(|t| t.status == PhaseStatus::Failed),
         });
         Some(g.id)
     }
@@ -893,10 +896,11 @@ async fn run_group(
             let device = snap.as_ref().and_then(|s| s.device.clone());
             let report = reports.get(session).copied().unwrap_or_default();
             let s = &samples[i];
-            // A device that moved nothing (its stage failed) has no two-way speed.
+            // A device whose stage failed, or that moved nothing, has no two-way speed.
             let two_way_bps = |pick: fn(&(f64, u64, u64)) -> u64| {
                 two_way_w
                     .as_ref()
+                    .filter(|_| !report.two_way_failed)
                     .and_then(|w| window_bps(s, w, pick))
                     .filter(|bps| *bps > 0.0)
             };

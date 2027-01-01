@@ -6,8 +6,10 @@
 //! The server answers `Welcome{...}`, or `Error{...}` followed by a Close frame.
 //!
 //! - **probe**: `Ping{seq}` → `Pong{seq}`, immediately.
-//! - **data**: one request at a time. `Download{id, bytes}` → `bytes` of binary frames (64
-//!   KiB each, the last one shorter) then `DownloadDone{id, server_ms}`.
+//! - **data**: one transfer at a time. `Download{id, bytes}` → `bytes` of binary frames (64
+//!   KiB each, the last one shorter) then `DownloadDone{id, server_ms}`. Up to
+//!   [`MAX_ORDERED_DOWNLOADS`] more can be ordered meanwhile, and follow without a pause;
+//!   anything else sent during a download, except `Abort`, is ignored.
 //!   `Upload{id, bytes}` followed by `bytes` of binary frames → `UploadDone{id, bytes,
 //!   server_ms}`. `Abort` (on this socket or the session's control socket) stops the
 //!   current transfer, which then ends with `Error{code: Conflict, message: "aborted"}`
@@ -79,11 +81,11 @@ pub const CONTROL_PING_INTERVAL: Duration = Duration::from_secs(10);
 pub const MAX_STREAMS: u8 = 8;
 /// Data sockets allowed per session: [`MAX_STREAMS`] for each direction of a two-way stage.
 pub const MAX_DATA_SOCKETS: usize = 2 * MAX_STREAMS as usize;
+/// How many more downloads a client may order on a data socket while one is running.
+pub const MAX_ORDERED_DOWNLOADS: usize = 4;
 
 // Close codes (RFC 6455 §7.4.1).
 const CLOSE_NORMAL: u16 = 1000;
-/// How many more downloads a client may order on a data socket while one is running.
-const MAX_ORDERED_DOWNLOADS: usize = 4;
 const CLOSE_PROTOCOL: u16 = 1002;
 const CLOSE_POLICY: u16 = 1008;
 const CLOSE_TOO_BIG: u16 = 1009;

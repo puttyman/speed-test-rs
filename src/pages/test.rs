@@ -41,7 +41,7 @@ use crate::model::profile::{PhaseStatus, Profile, Step};
 use crate::model::protocol::{GroupState, Phase};
 use crate::model::result::{Concurrency, PacketLossCounts, RunResult};
 use crate::model::scores::Scores;
-use crate::model::units::{format_ms, format_rate};
+use crate::model::units::{format_ms, format_rate, join_names};
 use crate::pages::api::{self, ServerInfo};
 use crate::ui_state::{keys, storage_get, storage_set, use_ui_state};
 
@@ -394,7 +394,7 @@ impl TestController {
         if names.is_empty() {
             return "another device".into();
         }
-        verdict::join_names(&names)
+        join_names(&names)
     }
 
     /// Fetches the medians of this device's earlier runs.

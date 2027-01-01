@@ -1,4 +1,5 @@
 import net from "node:net";
+import { test as base } from "@playwright/test";
 import { BASE } from "./helpers";
 
 /** One direction of one connection, on its way through the link. */
@@ -118,3 +119,16 @@ export async function slowLink(opts: { maxDataSockets?: number; wired?: boolean;
     },
   };
 }
+
+/** `test` with a `slowLink` that is closed after the test, also when the test fails. */
+export const test = base.extend<{ slowLink: typeof slowLink }>({
+  slowLink: async ({}, use) => {
+    const links: Awaited<ReturnType<typeof slowLink>>[] = [];
+    await use(async (opts) => {
+      const link = await slowLink(opts);
+      links.push(link);
+      return link;
+    });
+    for (const link of links) await link.close();
+  },
+});
