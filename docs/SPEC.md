@@ -266,8 +266,9 @@ keeps its name.
   fewer of them in the stage. In both cases the UI shows the two-way speeds without "alone"
   values or a percentage.
 - **When it goes wrong**, only the stage fails (`two_way.status: failed`), and the run is saved
-  with its ordinary results. In a group test, a device whose stage failed has no two-way speed. The stage waits up to **3 s** longer for a direction that hasn't
-  finished a single request; if it still hasn't, it has no two-way speed.
+  with its ordinary results. The stage waits up to **3 s** longer for a direction that hasn't
+  finished a single request; if it still hasn't, it has no two-way speed. In a group test, a
+  device whose stage failed has no two-way speed either.
 
 ### 5.4 Latency and jitter (idle)
 
