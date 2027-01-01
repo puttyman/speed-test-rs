@@ -38,15 +38,11 @@ for (const transport of ["websocket", "http"]) {
     expect(down.length).toBeGreaterThan(1);
     expect(up.length).toBeGreaterThan(1);
     expect(Math.max(down[0], up[0])).toBeLessThan(Math.min(down.at(-1)!, up.at(-1)!));
-    for (const k of [
-      "download_bps",
-      "upload_bps",
-      "two_way_download_bps",
-      "two_way_upload_bps",
-      "two_way_latency_ms",
-    ]) {
+    for (const k of ["download_bps", "upload_bps", "two_way_download_bps", "two_way_upload_bps"]) {
       expect(run.summary[k], k).toBeGreaterThan(0);
     }
+    // Measured at all: Firefox rounds these times to 1 ms, so on a local connection 0 is right.
+    expect(run.summary.two_way_latency_ms).toBeGreaterThanOrEqual(0);
     expect(run.phases.map((p: { kind: string }) => p.kind)).not.toContain("two_way");
     expect(errors).toEqual([]);
   });
