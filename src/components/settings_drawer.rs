@@ -10,6 +10,7 @@ use super::icons;
 use super::length_slider::{LengthSlider, length_summary};
 use super::segmented::Segmented;
 use super::theme_toggle::ThemeSegmented;
+use super::two_way::{TwoWaySwitch, switch_note};
 use super::units_toggle::UnitsToggle;
 use crate::ui_state::{MAX_STREAMS, MotionPref, PROFILES, TEST_LENGTHS, TRANSPORTS, use_ui_state};
 
@@ -183,7 +184,7 @@ pub fn SettingsDrawer(
                                 disabled=locked
                             />
                             <p class="length-summary">
-                                {move || length_summary(ui.effective_timed_ms())}
+                                {move || length_summary(ui.effective_timed_ms(), ui.two_way.get())}
                             </p>
                         </div>
                     </Show>
@@ -217,6 +218,13 @@ pub fn SettingsDrawer(
                             }
                         }}
                     </p>
+                    <TwoWaySwitch
+                        id="two-way-setting"
+                        checked=ui.two_way
+                        on_change=Callback::new(move |on| ui.two_way.set(on))
+                        note=Signal::derive(move || switch_note(ui.test_profile().two_way_ms()))
+                        disabled=locked
+                    />
                 </section>
 
                 <section class="setting-group" aria-labelledby="set-display">

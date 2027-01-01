@@ -18,7 +18,7 @@ use crate::components::icons;
 use crate::components::label_picker::{LabelPicker, clean_label};
 use crate::components::length_slider::{format_length, time_left};
 use crate::components::lobby::{
-    GroupActions, InviteActions, LobbyActions, LobbyLength, invite_caption, lobby_length,
+    GroupActions, InviteActions, LobbyActions, LobbyOptions, invite_caption, lobby_length,
     lobby_text,
 };
 use crate::components::motion::FlowMode;
@@ -33,6 +33,7 @@ use crate::components::result_view::{
 };
 use crate::components::server_card::ServerCard;
 use crate::components::stage::{self, Stage};
+use crate::components::two_way::{TwoWaySwitch, switch_note};
 use crate::components::verdict;
 use crate::model::device::default_label;
 use crate::model::history::LabelSummary;
@@ -1320,6 +1321,7 @@ pub fn TestPage() -> impl IntoView {
 /// Start, Stop, Test again; with others testing, "Start when free".
 #[component]
 fn SoloActions(test: TestController, view: Memo<View>) -> impl IntoView {
+    let ui = test.ui;
     let in_group = Memo::new(move |_| test.presence.group.with(Option::is_some));
     let running = Memo::new(move |_| view.get() == View::Running);
     view! {
@@ -1343,6 +1345,14 @@ fn SoloActions(test: TestController, view: Memo<View>) -> impl IntoView {
                 <TestAnyway test=test/>
             </Show>
         </div>
+        <Show when=move || !running.get()>
+            <TwoWaySwitch
+                id="two-way-main"
+                checked=ui.two_way
+                on_change=Callback::new(move |on| ui.two_way.set(on))
+                note=Signal::derive(move || switch_note(ui.test_profile().two_way_ms()))
+            />
+        </Show>
     }
 }
 
@@ -1399,7 +1409,7 @@ fn HeroNotes(test: TestController, view: Memo<View>) -> impl IntoView {
     view! {
         {move || sharing.get().map(|t| view! { <p class="hero-note">{t}</p> })}
         <Show when=move || view.get() == View::Lobby>
-            <LobbyLength/>
+            <LobbyOptions/>
         </Show>
         <Show when=move || view.get() == View::Done>
             {move || test.shared.get().map(|d| view! { <SharedBadge detail=d long=true/> })}

@@ -225,6 +225,18 @@
 	}
 }
 
+.hero-actions .two-way-control {
+	justify-items: end;
+	max-width: 30ch;
+	text-align: right;
+
+	@media (max-width: 760px) {
+		justify-items: center;
+		max-width: none;
+		text-align: center;
+	}
+}
+
 // Stage ----------------------------------------------------------------------
 // The server, the streams (canvas) and one row per device. The canvas and the
 // rows share the row height and icon size (--lane-h, --chip).

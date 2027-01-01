@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { fetchRun, runToCompletion, setupTwoWay, uid, watchErrors } from "./helpers";
+import { fetchRun, hydrated, runToCompletion, setup, setupTwoWay, uid, watchErrors } from "./helpers";
 
 // The two-way speed test: download and upload at the same time (SPEC §5.3, §5.4). Every stage
 // lasts 2.5 s here, with the test-only `?timed_ms=` override.
@@ -37,3 +37,34 @@ for (const transport of ["websocket", "http"]) {
     expect(errors).toEqual([]);
   });
 }
+
+test("the switch is off at first, remembered, and the same in both places", async ({ page }) => {
+  await setup(page, { label: `Sw ${uid()}` });
+  const main = page.locator("#two-way-main");
+  const setting = page.locator("#two-way-setting");
+  await expect(main).not.toBeChecked();
+  await expect(page.locator(".phase-cell")).toHaveCount(4);
+  await page.locator('label[for="two-way-main"]').click();
+  await expect(main).toBeChecked();
+  await expect(page.locator(".two-way-note").first()).toHaveText(
+    "Also downloads and uploads at the same time. Adds about 5 s.", // Quick
+  );
+  expect(await page.evaluate(() => localStorage.getItem("speedtest.two_way"))).toBe("1");
+  await page.reload();
+  await hydrated(page);
+  await expect(main).toBeChecked();
+  await page.locator("#settings-button").click();
+  await expect(setting).toBeChecked();
+  await page.locator('label[for="two-way-setting"]').click();
+  await page.keyboard.press("Escape");
+  await expect(main).not.toBeChecked();
+});
+
+test("with the switch off nothing two-way is saved", async ({ page }) => {
+  test.setTimeout(90_000);
+  const label = `Off ${uid()}`;
+  await setup(page, { label });
+  await runToCompletion(page);
+  await expect(page.locator(".phase-cell")).toHaveCount(4);
+  expect(JSON.stringify(await fetchRun(page, label))).not.toContain("two_way");
+});

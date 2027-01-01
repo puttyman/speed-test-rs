@@ -101,6 +101,7 @@ pub enum PresenceEvent {
         group: Uuid,
         host: String,
         direction_ms: Option<u32>,
+        two_way: bool,
     },
     /// Membership or state of the group this device is in.
     GroupUpdate {
@@ -109,6 +110,7 @@ pub enum PresenceEvent {
         members: Vec<Peer>,
         state: GroupState,
         direction_ms: Option<u32>,
+        two_way: bool,
     },
     /// Start `plan` in `starts_in_ms` (use [`super::start_at`]).
     GroupStart {
@@ -260,11 +262,12 @@ fn event_of(msg: ServerMsg) -> Option<PresenceEvent> {
             group,
             host,
             direction_ms,
-            two_way: _,
+            two_way,
         } => PresenceEvent::GroupInvite {
             group,
             host,
             direction_ms,
+            two_way: two_way.unwrap_or(false),
         },
         ServerMsg::GroupUpdate {
             group,
@@ -272,13 +275,14 @@ fn event_of(msg: ServerMsg) -> Option<PresenceEvent> {
             members,
             state,
             direction_ms,
-            two_way: _,
+            two_way,
         } => PresenceEvent::GroupUpdate {
             group,
             host,
             members,
             state,
             direction_ms,
+            two_way: two_way.unwrap_or(false),
         },
         ServerMsg::GroupStart {
             group,

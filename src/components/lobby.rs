@@ -5,17 +5,23 @@ use leptos::prelude::*;
 
 use super::length_slider::{LengthSlider, format_length};
 use super::presence::{GroupStage, GroupView, Invite, use_presence};
+use super::two_way::{TwoWaySwitch, switch_note};
 
-/// `"10 s download, then 10 s upload"`.
-fn plan_text(direction_ms: Option<u32>) -> String {
+/// `"10 s download, then 10 s upload"`, and `", then 10 s both ways"` with the two-way stage.
+fn plan_text(direction_ms: Option<u32>, two_way: bool) -> String {
     let l = format_length(direction_ms.unwrap_or(10_000));
-    format!("{l} download, then {l} upload")
+    let both = if two_way {
+        format!(", then {l} both ways")
+    } else {
+        String::new()
+    };
+    format!("{l} download, then {l} upload{both}")
 }
 
 pub fn invite_caption(invite: &Invite) -> String {
     format!(
         "{}, on every device at the same moment.",
-        plan_text(invite.direction_ms)
+        plan_text(invite.direction_ms, invite.two_way)
     )
 }
 
@@ -35,7 +41,7 @@ pub fn lobby_text(
             .map_or("the host", |m| m.device_name.as_str());
         return (
             format!("Waiting for {name} to start"),
-            format!("You're in. {}.", plan_text(direction_ms)),
+            format!("You're in. {}.", plan_text(direction_ms, group.two_way)),
         );
     }
     if n >= visible.max(2) {
@@ -111,9 +117,9 @@ pub fn LobbyActions() -> impl IntoView {
     }
 }
 
-/// The host's length slider.
+/// The host's choices: the length slider and the two-way switch.
 #[component]
-pub fn LobbyLength() -> impl IntoView {
+pub fn LobbyOptions() -> impl IntoView {
     let presence = use_presence();
     let length = Signal::derive(move || lobby_length(presence).unwrap_or(10_000));
     let host = Memo::new(move |_| presence.is_host());
@@ -130,6 +136,12 @@ pub fn LobbyLength() -> impl IntoView {
                 />
                 <span class="group-length-note">"each way"</span>
             </div>
+            <TwoWaySwitch
+                id="two-way-lobby"
+                checked=Signal::derive(move || lobby_two_way(presence))
+                on_change=Callback::new(move |on| presence.group_two_way.set(Some(on)))
+                note=Signal::derive(move || switch_note(length.get()))
+            />
         </Show>
     }
 }
@@ -140,6 +152,16 @@ pub fn lobby_length(presence: super::presence::PresenceCtx) -> Option<u32> {
         .group_length
         .get()
         .or_else(|| presence.group.with(|g| g.as_ref()?.direction_ms))
+}
+
+/// Whether the group test gets a two-way stage: the host's choice in this lobby, else what
+/// the group was created with (tracked).
+pub fn lobby_two_way(presence: super::presence::PresenceCtx) -> bool {
+    presence.group_two_way.get().unwrap_or_else(|| {
+        presence
+            .group
+            .with(|g| g.as_ref().is_some_and(|g| g.two_way))
+    })
 }
 
 /// Leave while a group test runs, Done afterwards.
@@ -187,7 +209,34 @@ mod tests {
                 .collect(),
             state: GroupState::Forming,
             direction_ms: Some(4000),
+            two_way: false,
         }
+    }
+
+    #[test]
+    fn plan_texts() {
+        assert_eq!(
+            plan_text(Some(10_000), true),
+            "10 s download, then 10 s upload, then 10 s both ways"
+        );
+        assert_eq!(plan_text(None, false), "10 s download, then 10 s upload");
+        let invite = Invite {
+            group: Uuid::nil(),
+            host: "D1".into(),
+            direction_ms: Some(4000),
+            two_way: true,
+        };
+        assert_eq!(
+            invite_caption(&invite),
+            "4 s download, then 4 s upload, then 4 s both ways, on every device at the same moment."
+        );
+        // A member reads what the group will do, not what its own switch says.
+        let mut g = group(3);
+        g.two_way = true;
+        assert_eq!(
+            lobby_text(&g, false, 3, Some(4000)).1,
+            "You're in. 4 s download, then 4 s upload, then 4 s both ways."
+        );
     }
 
     #[test]

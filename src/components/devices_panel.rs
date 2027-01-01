@@ -177,7 +177,13 @@ pub fn DevicesPanel(
                     <button
                         type="button"
                         class="pill-button pill-ghost devices-invite"
-                        on:click=move |_| presence.create_group(untrack(|| ui.group_length()))
+                        on:click=move |_| {
+                            presence
+                                .create_group(
+                                    untrack(|| ui.group_length()),
+                                    ui.two_way.get_untracked(),
+                                )
+                        }
                     >
                         {icons::users()}
                         "Test together"
@@ -221,8 +227,12 @@ pub fn InviteToast() -> impl IntoView {
                                     .direction_ms
                                     .map(|ms| {
                                         view! {
-                                            <span class="toast-sub">
-                                                {format!("Test together · {} each way", format_length(ms))}
+                                            <span class="toast-sub" class:is-long=inv.two_way>
+                                                {format!(
+                                                    "Test together · {} each way{}",
+                                                    format_length(ms),
+                                                    if inv.two_way { " and both at once" } else { "" },
+                                                )}
                                             </span>
                                         }
                                     })}

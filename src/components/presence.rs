@@ -116,6 +116,8 @@ pub struct GroupView {
     pub state: GroupState,
     /// Download (and upload) time of the group's plan (ms).
     pub direction_ms: Option<u32>,
+    /// The plan ends with a two-way stage.
+    pub two_way: bool,
 }
 
 /// Where this device is in a group test.
@@ -148,6 +150,8 @@ pub struct Invite {
     pub host: String,
     /// Download (and upload) time of the group's plan (ms).
     pub direction_ms: Option<u32>,
+    /// The plan ends with a two-way stage.
+    pub two_way: bool,
 }
 
 /// Shared presence state. Cheap to copy.
@@ -185,6 +189,8 @@ pub struct PresenceCtx {
     pub group_starts_at: RwSignal<f64>,
     /// The length the host picked in the forming group (ms); `None` = unchanged.
     pub group_length: RwSignal<Option<u32>>,
+    /// The host's two-way switch in the forming group; `None` = unchanged.
+    pub group_two_way: RwSignal<Option<bool>>,
     #[cfg(feature = "hydrate")]
     handle: StoredValue<Option<crate::engine::presence::PresenceHandle>, LocalStorage>,
     #[cfg(feature = "hydrate")]
@@ -213,6 +219,7 @@ impl PresenceCtx {
             group_plan: RwSignal::new(Vec::new()),
             group_starts_at: RwSignal::new(0.0),
             group_length: RwSignal::new(None),
+            group_two_way: RwSignal::new(None),
             #[cfg(feature = "hydrate")]
             handle: StoredValue::new_local(None),
             #[cfg(feature = "hydrate")]
@@ -254,17 +261,19 @@ impl PresenceCtx {
     }
 
     /// "Test together": creates a group with this device as host, of
-    /// `direction_ms` each way (`None` = the server default).
-    pub fn create_group(&self, direction_ms: Option<u32>) {
+    /// `direction_ms` each way (`None` = the server default), and then both ways at once
+    /// with `two_way`.
+    pub fn create_group(&self, direction_ms: Option<u32>, two_way: bool) {
         self.group_length.set(None);
+        self.group_two_way.set(None);
         #[cfg(feature = "hydrate")]
         if let Some(h) = self.handle()
-            && !h.create_group(direction_ms, false)
+            && !h.create_group(direction_ms, two_way)
         {
             self.notice.set(Some("Not connected to the server".into()));
         }
         #[cfg(not(feature = "hydrate"))]
-        let _ = direction_ms;
+        let _ = (direction_ms, two_way);
     }
 
     pub fn join_group(&self, group: Uuid) {
@@ -279,11 +288,16 @@ impl PresenceCtx {
         let _ = group;
     }
 
-    /// Host only: starts the group test with the length picked in the lobby.
+    /// Host only: starts the group test with the length and the two-way switch as shown in
+    /// the lobby. The switch is only sent when it differs from what the group already has.
     pub fn start_group(&self) {
         #[cfg(feature = "hydrate")]
         if let Some(h) = self.handle() {
-            h.start_group(self.group_length.get_untracked(), None);
+            let now = self
+                .group
+                .with_untracked(|g| g.as_ref().is_some_and(|g| g.two_way));
+            let two_way = self.group_two_way.get_untracked().filter(|v| *v != now);
+            h.start_group(self.group_length.get_untracked(), two_way);
         }
     }
 
@@ -413,6 +427,7 @@ mod imp {
                 group,
                 host,
                 direction_ms,
+                two_way,
             } => {
                 // Ignore invites while already in a group.
                 if ctx.group.with_untracked(Option::is_none) {
@@ -420,6 +435,7 @@ mod imp {
                         group,
                         host,
                         direction_ms,
+                        two_way,
                     }));
                 }
             }
@@ -429,6 +445,7 @@ mod imp {
                 members,
                 state,
                 direction_ms,
+                two_way,
             } => {
                 let me = ctx.session.get_untracked();
                 let member = members.iter().any(|m| Some(m.id) == me);
@@ -467,6 +484,7 @@ mod imp {
                             members,
                             state,
                             direction_ms,
+                            two_way,
                         }));
                     }
                     _ => {
