@@ -4,10 +4,12 @@
 use leptos::prelude::*;
 
 use super::charts::{Series, TwoWayOverlay};
+use super::icons;
 use super::length_slider::format_length;
 use crate::model::profile::PhaseStatus;
 use crate::model::result::RunResult;
-use crate::model::units::{Unit, format_rate};
+use crate::model::units::{Unit, format_ms, format_rate};
+use crate::ui_state::use_ui_state;
 
 const UNAVAILABLE: &str = "Unavailable";
 
@@ -73,6 +75,143 @@ pub fn overlay(r: &RunResult) -> Option<TwoWayOverlay> {
         alone_down: alone(r.summary.download_bps),
         alone_up: alone(r.summary.upload_bps),
     })
+}
+
+/// Down and up speed of one measurement.
+type Speeds = (Option<f64>, Option<f64>);
+
+/// A direction that reaches this share of its speed alone "kept its speed".
+const KEPT: f64 = 0.9;
+
+fn positive(v: Option<f64>) -> Option<f64> {
+    v.filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// What the two-way stage showed, in one line.
+pub fn headline(alone: Speeds, both: Speeds, comparable: bool, unit: Unit) -> String {
+    let rate = |v: f64| {
+        let (v, u) = format_rate(v, unit);
+        format!("{v} {u}")
+    };
+    let (down, up) = match (positive(both.0), positive(both.1)) {
+        (Some(d), Some(u)) => (d, u),
+        (Some(d), None) => return format!("{} down, upload unavailable", rate(d)),
+        (None, Some(u)) => return format!("{} up, download unavailable", rate(u)),
+        (None, None) => return "Two-way speed unavailable".into(),
+    };
+    let (Some(alone_down), Some(alone_up), true) =
+        (positive(alone.0), positive(alone.1), comparable)
+    else {
+        return format!("{} down and {} up at the same time", rate(down), rate(up));
+    };
+    let (kept_down, kept_up) = (down / alone_down, up / alone_up);
+    let slowed = |kept: f64| format!("{:.0}%", (1.0 - kept) * 100.0);
+    match (kept_down >= KEPT, kept_up >= KEPT) {
+        (true, true) => "Full speed in both directions at once".into(),
+        (true, false) => format!(
+            "Upload slowed by {}, download kept its speed",
+            slowed(kept_up)
+        ),
+        (false, true) => format!(
+            "Download slowed by {}, upload kept its speed",
+            slowed(kept_down)
+        ),
+        (false, false) => format!(
+            "Download slowed by {}, upload by {}",
+            slowed(kept_down),
+            slowed(kept_up)
+        ),
+    }
+}
+
+/// The card's rows: color, label, value. A row only compares when both speeds were measured
+/// alike and the one alone exists.
+pub fn card_rows(r: &RunResult, unit: Unit) -> [(Series, &'static str, String); 3] {
+    type Format = Box<dyn Fn(f64) -> (String, &'static str)>;
+    let fair = r.two_way_comparable();
+    let value = |before: Option<f64>, now: Option<f64>, format: Format| match (
+        before.map(&format),
+        now.map(&format),
+    ) {
+        (Some((a, au)), Some((b, bu))) if au == bu => format!("{a} → {b} {bu}"),
+        (Some((a, au)), Some((b, bu))) => format!("{a} {au} → {b} {bu}"),
+        (Some((a, au)), None) => format!("{a} {au} → {UNAVAILABLE}"),
+        (None, Some((b, bu))) => format!("{b} {bu}"),
+        (None, None) => UNAVAILABLE.to_owned(),
+    };
+    let row = |series, [plain, compared]: [&'static str; 2], before: Option<f64>, now, format| {
+        let before = before.filter(|_| fair);
+        let label = if before.is_some() { compared } else { plain };
+        (series, label, value(before, now, format))
+    };
+    let s = &r.summary;
+    [
+        row(
+            Series::Download,
+            ["Download", "Download, alone → two-way"],
+            positive(s.download_bps),
+            positive(s.two_way_download_bps),
+            Box::new(move |v| format_rate(v, unit)),
+        ),
+        row(
+            Series::Upload,
+            ["Upload", "Upload, alone → two-way"],
+            positive(s.upload_bps),
+            positive(s.two_way_upload_bps),
+            Box::new(move |v| format_rate(v, unit)),
+        ),
+        row(
+            Series::Latency,
+            ["Delay", "Delay, idle → two-way"],
+            s.latency_ms,
+            s.two_way_latency_ms,
+            Box::new(format_ms),
+        ),
+    ]
+}
+
+/// The result of a run's two-way stage: what both directions at once did to each speed.
+#[component]
+pub fn TwoWayCard(#[prop(into)] result: Signal<Option<RunResult>>) -> impl IntoView {
+    let ui = use_ui_state();
+    move || {
+        let unit = ui.units.get();
+        result.with(|r| {
+            let r = r.as_ref()?;
+            r.two_way.filter(|t| t.status != PhaseStatus::Skipped)?;
+            let s = &r.summary;
+            let title = headline(
+                (s.download_bps, s.upload_bps),
+                (s.two_way_download_bps, s.two_way_upload_bps),
+                r.two_way_comparable(),
+                unit,
+            );
+            Some(view! {
+                <section class="card two-way-card" aria-labelledby="two-way-title">
+                    <p class="two-way-eyebrow">{icons::arrows_both()} "Two-way"</p>
+                    <h2 id="two-way-title" class="card-title">{title}</h2>
+                    <dl class="two-way-rows">
+                        {card_rows(r, unit)
+                            .map(|(series, label, value)| {
+                                view! {
+                                    <div class=series.class()>
+                                        <dt>{label}</dt>
+                                        <dd>{value}</dd>
+                                    </div>
+                                }
+                            })}
+                    </dl>
+                    <p class="card-note">
+                        "On Wi-Fi, both directions share the same air, so lower speeds here are normal."
+                        {(r.profile == "quick")
+                            .then_some(
+                                " Use the Standard profile to see how much each direction slowed.",
+                            )}
+                    </p>
+                </section>
+            })
+        })
+    }
 }
 
 /// What the switch does and how much time it adds.
@@ -191,5 +330,95 @@ pub(crate) mod tests {
             ..run()
         };
         assert_eq!(overlay(&without), None);
+    }
+
+    #[test]
+    fn headlines() {
+        let m = |v: f64| (v > 0.0).then_some(v * 1e6);
+        let h = |a: (f64, f64), b: (f64, f64), c| {
+            headline((m(a.0), m(a.1)), (m(b.0), m(b.1)), c, Unit::Mbps)
+        };
+        let alone = (600.0, 520.0);
+        let full = "Full speed in both directions at once";
+        assert_eq!(h(alone, (560.0, 500.0), true), full);
+        assert_eq!(h(alone, (700.0, 700.0), true), full);
+        assert_eq!(
+            h(alone, (590.0, 210.0), true),
+            "Upload slowed by 60%, download kept its speed"
+        );
+        assert_eq!(
+            h(alone, (340.0, 510.0), true),
+            "Download slowed by 43%, upload kept its speed"
+        );
+        assert_eq!(
+            h(alone, (340.0, 210.0), true),
+            "Download slowed by 43%, upload by 60%"
+        );
+        let plain = "340 Mbps down and 210 Mbps up at the same time";
+        assert_eq!(h(alone, (340.0, 210.0), false), plain);
+        assert_eq!(h((0.0, 520.0), (340.0, 210.0), true), plain);
+        assert_eq!(
+            headline(
+                (Some(0.0), Some(0.0)),
+                (m(340.0), m(210.0)),
+                true,
+                Unit::Mbps
+            ),
+            plain
+        );
+        // A direction that never finished a request.
+        assert_eq!(
+            h(alone, (340.0, 0.0), true),
+            "340 Mbps down, upload unavailable"
+        );
+        assert_eq!(
+            h(alone, (0.0, 210.0), true),
+            "210 Mbps up, download unavailable"
+        );
+        assert_eq!(h(alone, (0.0, 0.0), true), "Two-way speed unavailable");
+    }
+
+    #[test]
+    fn what_the_card_compares() {
+        let text = |r: &RunResult| card_rows(r, Unit::Mbps).map(|(_, label, value)| (label, value));
+        assert_eq!(
+            text(&run()),
+            [
+                ("Download, alone → two-way", "600 → 340 Mbps".to_string()),
+                ("Upload, alone → two-way", "520 → 210 Mbps".to_string()),
+                ("Delay, idle → two-way", "2.00 → 38.0 ms".to_string()),
+            ]
+        );
+        let quick = RunResult {
+            profile: "quick".into(),
+            ..run()
+        };
+        assert_eq!(
+            text(&quick),
+            [
+                ("Download", "340 Mbps".to_string()),
+                ("Upload", "210 Mbps".to_string()),
+                ("Delay", "38.0 ms".to_string()),
+            ]
+        );
+        // Different units, and a value that is missing on one side.
+        let mut r = run();
+        r.summary.download_bps = Some(1.2e9);
+        r.summary.two_way_upload_bps = None;
+        r.summary.latency_ms = None;
+        assert_eq!(
+            text(&r),
+            [
+                (
+                    "Download, alone → two-way",
+                    "1.20 Gbps → 340 Mbps".to_string()
+                ),
+                (
+                    "Upload, alone → two-way",
+                    "520 Mbps → Unavailable".to_string()
+                ),
+                ("Delay", "38.0 ms".to_string()),
+            ]
+        );
     }
 }

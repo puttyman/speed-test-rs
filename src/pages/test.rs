@@ -33,7 +33,7 @@ use crate::components::result_view::{
 };
 use crate::components::server_card::ServerCard;
 use crate::components::stage::{self, Stage};
-use crate::components::two_way::{TwoWaySwitch, overlay, switch_note};
+use crate::components::two_way::{TwoWayCard, TwoWaySwitch, overlay, switch_note};
 use crate::components::verdict;
 use crate::model::device::default_label;
 use crate::model::history::LabelSummary;
@@ -1416,6 +1416,7 @@ pub fn TestPage() -> impl IntoView {
                         })
                 }
             >
+                <TwoWayCard result=test.result/>
                 <Show when=move || has_result.get()>
                     <QualityCard
                         scores=test.scores

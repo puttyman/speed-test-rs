@@ -1,4 +1,4 @@
-import { test, expect, type Locator } from "@playwright/test";
+import { test, expect, type Locator, type Page } from "@playwright/test";
 import {
   BASE,
   fetchRun,
@@ -103,10 +103,43 @@ test("the strip and the big number show both directions", async ({ page }) => {
   await expect(page.locator(".phase-cell")).toHaveCount(5);
   // The graph marks the stage and the speeds alone, here and on the saved run's page.
   await expectSections(page.locator(".stage-chart"));
+  await expectCard(page);
   const run = await fetchRun(page, label);
   await page.goto(`${BASE}/runs/${run.id}`);
   await expectSections(page.locator(".live-card"));
+  await expectCard(page);
 });
+
+test("after a quick test the card has no comparison", async ({ page }) => {
+  test.setTimeout(90_000);
+  await setup(page, { label: `Quick ${uid()}` });
+  await page.locator('label[for="two-way-main"]').click();
+  await runToCompletion(page);
+  const card = page.locator(".two-way-card");
+  await expect(card.getByRole("heading")).toHaveText(/^[\d.]+ [MG]bps down and [\d.]+ [MG]bps up at the same time$/);
+  await expect(card.locator("dt")).toHaveText(["Download", "Upload", "Delay"]);
+  await expect(card).toContainText("Use the Standard profile to see how much each direction slowed.");
+  await expect(card).not.toContainText("%");
+  await expect(card).not.toContainText("alone");
+  await expect(page.locator(".stage-chart .section-shade")).toHaveCount(1);
+  await expect(page.locator(".stage-chart .alone-line")).toHaveCount(0);
+});
+
+/** The "Two-way" card: what both directions did to each other. */
+async function expectCard(page: Page) {
+  const card = page.locator(".two-way-card");
+  await expect(card.getByRole("heading")).toHaveText(
+    /^(Full speed in both directions at once|(Download|Upload) slowed by \d+%, (upload|download) (kept its speed|by \d+%))$/,
+  );
+  await expect(card.locator("dt")).toHaveText([
+    "Download, alone → two-way",
+    "Upload, alone → two-way",
+    "Delay, idle → two-way",
+  ]);
+  for (const value of await card.locator("dd").allTextContents())
+    expect(value).toMatch(/^[\d.]+( [MG]bps)? → [\d.]+ ([MG]bps|ms)$/);
+  await expect(card).toContainText("On Wi-Fi, both directions share the same air");
+}
 
 async function expectSections(chart: Locator) {
   await expect(chart.locator(".section-shade")).toHaveCount(1);

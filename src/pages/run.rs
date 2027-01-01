@@ -13,6 +13,7 @@ use crate::components::quality_card::QualityCard;
 use crate::components::result_view::{
     ResultDetails, ResultTiles, RunInfoCard, SharedBadge, ThroughputCard, format_when, shared_text,
 };
+use crate::components::two_way::TwoWayCard;
 use crate::model::result::RunResult;
 use crate::model::units::{format_ms, format_rate};
 use crate::pages::api;
@@ -132,6 +133,7 @@ pub fn RunPage() -> impl IntoView {
                         </section>
                         <ResultTiles result=result/>
                         <ThroughputCard result=result/>
+                        <TwoWayCard result=result/>
                         <div class="card-row">
                             <QualityCard
                                 scores=Signal::derive(move || result.with(|r| r.as_ref().map(|r| r.scores)))
