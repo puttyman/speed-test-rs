@@ -54,14 +54,20 @@ export async function setup(
   if (opts.label) await expect(page.locator(".label-text")).toHaveText(opts.label);
 }
 
-/** Opens the test page for a two-way run of 2.5 s per stage. */
-export async function setupTwoWay(page: Page, label: string, transport = "websocket", base = BASE) {
+/** Opens the test page for a two-way run of `ms` per stage. */
+export async function setupTwoWay(
+  page: Page,
+  label: string,
+  transport = "websocket",
+  base = BASE,
+  ms = 2500,
+) {
   await setup(page, { label, transport }, base);
   await page.evaluate(() => {
     localStorage.setItem("speedtest.test_length", "timed");
     localStorage.setItem("speedtest.two_way", "1");
   });
-  await page.goto(`${base}/?timed_ms=2500`);
+  await page.goto(`${base}/?timed_ms=${ms}`);
   await hydrated(page);
 }
 

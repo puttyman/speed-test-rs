@@ -9,7 +9,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use futures::future::{join_all, try_join_all};
+use futures::future::{join_all, try_join, try_join_all};
 use uuid::Uuid;
 
 use super::js::{EngineError, Result, now, sleep, timeout};
@@ -264,14 +264,9 @@ impl WsTransport {
             let mut pending = false;
             for (i, s) in sockets.iter().enumerate() {
                 while remaining[i] > 0 && s.buffered_amount() < MAX_BUFFERED_BYTES {
-                    let n = remaining[i].min(CHUNK_BYTES as u64) as usize;
                     let off = offsets[i];
-                    if n == CHUNK_BYTES {
-                        s.send_view(self.upload.chunk(off / CHUNK_BYTES))?;
-                    } else {
-                        s.send_view(&self.upload.view(off, n))?;
-                    }
-                    remaining[i] -= n as u64;
+                    let n = self.send_chunk(s, off, remaining[i])?;
+                    remaining[i] -= n;
                     offsets[i] = (off + CHUNK_BYTES) % buf_len;
                 }
                 pending |= remaining[i] > 0;
@@ -309,12 +304,121 @@ impl WsTransport {
             round_trips: 1,
         })
     }
+
+    /// Downloads on all sockets of a two-way stage until it is dropped, without a pause: each
+    /// socket always has requests on order, together less than `share` bytes. `arrived` hears of
+    /// every finished one.
+    pub async fn download_nonstop(&self, share: u64, arrived: &dyn Fn()) -> Result<()> {
+        let sockets = self.two_way_sockets(|t| &t.download)?;
+        let bytes = (share / 4).max(1);
+        let each = sockets.iter().map(|s| async move {
+            let order = || {
+                s.send(&ClientMsg::Download {
+                    id: self.id(),
+                    bytes,
+                })
+            };
+            let mut expected = s.rx_bytes();
+            order()?;
+            order()?;
+            loop {
+                order()?;
+                next_download_done(s).await?;
+                expected += bytes;
+                // Parts of the next one may already be there.
+                if s.rx_bytes() < expected {
+                    return Err(EngineError::Protocol(format!(
+                        "two-way download: received {} of {expected} bytes",
+                        s.rx_bytes()
+                    )));
+                }
+                arrived();
+            }
+        });
+        try_join_all(each).await.map(|_: Vec<()>| ())
+    }
+
+    fn two_way_sockets(
+        &self,
+        direction: impl Fn(&TwoWaySockets) -> &Vec<Rc<Socket>>,
+    ) -> Result<Vec<Rc<Socket>>> {
+        match self.two_way.borrow().as_ref() {
+            Some(t) => Ok(direction(t).clone()),
+            None => Err(EngineError::Protocol("no two-way sockets".into())),
+        }
+    }
+
+    /// Uploads on all sockets of a two-way stage until it is dropped, without a pause: each
+    /// socket sends one request after the other and doesn't wait for the replies. At most
+    /// `share` bytes wait in each socket. `arrived` gets the size of every request the server
+    /// has confirmed.
+    pub async fn upload_nonstop(&self, share: u64, arrived: &dyn Fn(u64)) -> Result<()> {
+        let sockets = self.two_way_sockets(|t| &t.upload)?;
+        let bytes = (share / 4).max(1);
+        let each = sockets.iter().map(|s| async move {
+            let send = async {
+                let (mut offset, mut since_pause) = (0, 0);
+                loop {
+                    s.send(&ClientMsg::Upload {
+                        id: self.id(),
+                        bytes,
+                    })?;
+                    let mut left = bytes;
+                    while left > 0 {
+                        // Let the socket drain (and timers run).
+                        while since_pause >= share || u64::from(s.buffered_amount()) >= share {
+                            sleep(1).await;
+                            since_pause = 0;
+                        }
+                        let n = self.send_chunk(s, offset, left)?;
+                        left -= n;
+                        since_pause += n;
+                        offset = (offset + CHUNK_BYTES) % self.upload.len();
+                    }
+                }
+            };
+            let receive = async {
+                loop {
+                    let (id, got, _) = next_upload_done(s).await?;
+                    if got != bytes {
+                        return Err(EngineError::Protocol(format!(
+                            "upload {id}: server received {got} of {bytes} bytes"
+                        )));
+                    }
+                    arrived(got);
+                }
+            };
+            try_join::<_, _>(send, receive).await.map(|((), ())| ())
+        });
+        try_join_all(each).await.map(|_| ())
+    }
+
+    /// Sends the next piece of a request with `left` bytes to go; returns its size.
+    fn send_chunk(&self, s: &Socket, offset: usize, left: u64) -> Result<u64> {
+        let n = left.min(CHUNK_BYTES as u64) as usize;
+        if n == CHUNK_BYTES {
+            s.send_view(self.upload.chunk(offset / CHUNK_BYTES))?;
+        } else {
+            s.send_view(&self.upload.view(offset, n))?;
+        }
+        Ok(n as u64)
+    }
 }
 
 async fn wait_download_done(s: &Socket, id: u32) -> Result<f64> {
     loop {
+        let (i, server_ms) = next_download_done(s).await?;
+        if i == id {
+            return Ok(server_ms);
+        }
+    }
+}
+
+/// ID and server-measured duration of the next finished download.
+async fn next_download_done(s: &Socket) -> Result<(u32, f64)> {
+    loop {
         match s.recv().await?.msg {
-            ServerMsg::DownloadDone { id: i, server_ms } if i == id => return Ok(server_ms),
+            ServerMsg::DownloadDone { id, server_ms } => return Ok((id, server_ms)),
             ServerMsg::Error { code, message } => {
                 return Err(EngineError::Server { code, message });
             }
@@ -325,12 +429,22 @@ async fn wait_download_done(s: &Socket, id: u32) -> Result<f64> {
 
 async fn wait_upload_done(s: &Socket, id: u32) -> Result<(u64, f64)> {
     loop {
+        let (i, bytes, server_ms) = next_upload_done(s).await?;
+        if i == id {
+            return Ok((bytes, server_ms));
+        }
+    }
+}
+
+/// ID, size and server-measured duration of the next finished upload.
+async fn next_upload_done(s: &Socket) -> Result<(u32, u64, f64)> {
+    loop {
         match s.recv().await?.msg {
             ServerMsg::UploadDone {
-                id: i,
+                id,
                 bytes,
                 server_ms,
-            } if i == id => return Ok((bytes, server_ms)),
+            } => return Ok((id, bytes, server_ms)),
             ServerMsg::Error { code, message } => {
                 return Err(EngineError::Server { code, message });
             }

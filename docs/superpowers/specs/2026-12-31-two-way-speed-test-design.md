@@ -208,24 +208,25 @@ The owner chose this from a mockup (example numbers):
   during the pause, so the shared schedule still holds.
 - The server allows 8 data connections per device today. This becomes 16. The advertised limit
   (`max_streams`) stays 8 and now means "per direction".
-- **HTTP mode** works too, with at most 2 streams each way **(my call)**. Browsers allow about
+- **HTTP mode** works too, with 2 streams each way **(my call)**. Browsers allow about
   six HTTP/1.1 connections to a server, and the pings need one.
 
 ### The numbers
 
 - Two-way samples go in **their own buckets**. They never enter the ordinary download, upload,
   latency-under-load, peak, average or rating values.
-- Two-way speed uses the same method as the ordinary speed (the 90th percentile of the
-  requests), so "alone" and "two-way" compare like with like. Requests that start in the
-  first second (at most a fifth of the stage) don't count, because the other direction is
-  still getting up to speed. If that leaves none, all of them count.
+- Two-way speed is the average: bytes moved per time, after the first second (at most a fifth
+  of the stage), because the other direction is still getting up to speed then. Both directions
+  run without a pause until the end. *(Changed while building. The first plan was the 90th
+  percentile of the requests, like the ordinary speed. Measured on links with a known speed, it
+  read 16–40% too high, and up to 5 times on a slow link: both directions together "moved" 370
+  Mbps on a 300 Mbps link. The average is within 3% of what really passed.)*
 - **When "alone" and "two-way" can't be compared (my call).** Quick only sends small requests,
   so its one-way speed can read too low on a fast link. HTTP mode with more than 2 streams uses
   fewer streams in the two-way stage. In both cases the app shows the two-way speeds without a
   percentage.
-- An upload's time includes the wait for the server's "done" reply, minus one round trip. Today
-  that is the idle round trip. In this stage the reply waits behind the download, so the
-  round trip measured **during the stage** is used. Otherwise uploads would read too slow.
+- Uploads count what the server has confirmed. The browser's own counter runs ahead by what
+  waits in the system's buffers, which is too much on a slow link.
 - Delay under two-way load uses the same filter and median as latency under load today.
 - New summary fields, empty when not measured: `two_way_download_bps`, `two_way_upload_bps`,
   `two_way_latency_ms`, `two_way_jitter_ms`.
@@ -240,9 +241,9 @@ The owner chose this from a mockup (example numbers):
 - If the extra connections can't be opened, or the stage breaks, the **stage** is marked
   failed and the run carries on. The ordinary results are kept and saved, and the Two-way cell
   says "Unavailable".
-- The stage stops at most 3 s after its scheduled end, even on a very slow link. A direction
-  that finished no request by then has no two-way speed and shows "Unavailable". The byte
-  counters in the browser are not reliable enough for an estimate there.
+- The stage ends on time. Only if a direction hasn't finished a single request, on a very slow
+  link, it waits up to 3 s longer. A direction that still has none has no two-way speed and
+  shows "Unavailable".
 - Stop works at any moment, as today.
 
 ### Test together, on the server

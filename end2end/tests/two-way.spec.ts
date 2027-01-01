@@ -9,9 +9,11 @@ import {
   runToCompletion,
   setup,
   setupTwoWay,
+  startRun,
   uid,
   watchErrors,
 } from "./helpers";
+import { slowLink } from "./slow-link";
 
 // The two-way speed test: download and upload at the same time (SPEC §5.3, §5.5). Every stage
 // lasts 2.5 s here, with the test-only `?timed_ms=` override.
@@ -176,6 +178,76 @@ test("the organizer's own setting goes into the invite", async ({ browser }) => 
   await expect(guest.page.locator(".invite-join")).toHaveCount(0);
   await host.ctx.close();
   await guest.ctx.close();
+});
+
+test("a slow link still gives both speeds, on time", async ({ page }) => {
+  test.setTimeout(120_000);
+  const link = await slowLink();
+  const label = `Slow ${uid()}`;
+  await setupTwoWay(page, label, "websocket", link.url);
+  link.limit(8);
+  await runToCompletion(page);
+  const run = await fetchRun(page, label);
+  expect(run.two_way.status).toBe("done");
+  expect(run.two_way.end_ms - run.two_way.start_ms).toBeLessThanOrEqual(5600);
+  const { two_way_download_bps: down, two_way_upload_bps: up } = run.summary;
+  for (const bps of [down, up]) {
+    expect(bps).toBeGreaterThan(0);
+    expect(bps).toBeLessThan(8e6 * 1.3); // no direction claims more than the whole link
+  }
+  // Nor do both together: that is what moved at the same time.
+  expect(down + up).toBeLessThan(8e6 * 1.3);
+  await link.close();
+});
+
+for (const transport of ["websocket", "http"] as const) {
+  test(`a wired link keeps its speed in both directions (${transport})`, async ({ page }) => {
+    test.setTimeout(120_000);
+    const link = await slowLink({ wired: true });
+    const label = `Wired ${uid()}`;
+    // The shortest stage in the app. Uploads over HTTP count once they are finished, so in an
+    // even shorter one a single pause would weigh too much.
+    await setupTwoWay(page, label, transport, link.url, 5000);
+    link.limit(40);
+    await runToCompletion(page);
+    const { summary } = await fetchRun(page, label);
+    expect(summary.two_way_download_bps).toBeGreaterThan(40e6 * 0.85);
+    expect(summary.two_way_upload_bps).toBeGreaterThan(40e6 * 0.85);
+    await link.close();
+  });
+}
+
+test("a refused extra connection keeps the ordinary result", async ({ page }) => {
+  test.setTimeout(120_000);
+  const link = await slowLink({ maxDataSockets: 1 });
+  const label = `Refused ${uid()}`;
+  await setupTwoWay(page, label, "websocket", link.url);
+  link.limit(50);
+  await runToCompletion(page);
+  await expect(page.locator('.phase-cell[data-phase="Two-way"]')).toContainText("Unavailable");
+  await expect(page.locator('.phase-cell[data-phase="Download"] .phase-value')).toHaveText(/\d/);
+  const run = await fetchRun(page, label);
+  expect(run.two_way.status).toBe("failed");
+  expect(run.summary.download_bps).toBeGreaterThan(0);
+  expect(run.summary.two_way_download_bps).toBeUndefined();
+  await link.close();
+});
+
+test("Stop works during the two-way stage", async ({ page }) => {
+  test.setTimeout(120_000);
+  const link = await slowLink();
+  const label = `Stop ${uid()}`;
+  await setupTwoWay(page, label, "websocket", link.url);
+  link.limit(20);
+  await startRun(page);
+  await expect(page.locator(".hero-caption")).toContainText("Two-way ·", { timeout: 30_000 });
+  await page.locator(".start-button").click();
+  await expect(page.locator("h1")).toHaveText("Test stopped");
+  const list = await (await page.request.get(`${BASE}/api/runs?label=${encodeURIComponent(label)}`)).json();
+  expect(list.runs).toEqual([]);
+  // The next test runs through.
+  await runToCompletion(page);
+  await link.close();
 });
 
 /** The "Two-way" card: what both directions did to each other. */

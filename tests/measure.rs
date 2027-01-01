@@ -356,6 +356,23 @@ async fn download_exact_bytes_then_done() {
 }
 
 #[tokio::test]
+async fn downloads_can_be_ordered_ahead() {
+    let server = Server::start(Opts::default()).await;
+    let mut ws = server.open(Role::Data, Uuid::new_v4()).await;
+    let bytes = 3_000_000;
+    for id in [1, 2, 3] {
+        send(&mut ws, &ClientMsg::Download { id, bytes }).await;
+    }
+    for id in [1, 2, 3] {
+        let (total, _) =
+            tokio::time::timeout(Duration::from_secs(5), read_download(&mut ws, id, None))
+                .await
+                .unwrap_or_else(|_| panic!("download {id} never came"));
+        assert_eq!(total, bytes, "download {id}");
+    }
+}
+
+#[tokio::test]
 async fn upload_exact_bytes() {
     let server = Server::start(Opts::default()).await;
     let session = Uuid::new_v4();
@@ -525,6 +542,8 @@ async fn abort_stops_a_download() {
             },
         )
         .await;
+        // One ordered ahead goes too.
+        send(&mut ws, &ClientMsg::Download { id: 9, bytes: 5 }).await;
         // Read a little, then abort.
         let mut got = 0u64;
         while got < 1_000_000 {

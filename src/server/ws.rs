@@ -30,6 +30,7 @@
 //! `permessage-deflate` is never negotiated (Axum doesn't implement it), so random payload
 //! bytes go over the wire as-is.
 
+use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -81,6 +82,8 @@ pub const MAX_DATA_SOCKETS: usize = 2 * MAX_STREAMS as usize;
 
 // Close codes (RFC 6455 §7.4.1).
 const CLOSE_NORMAL: u16 = 1000;
+/// How many more downloads a client may order on a data socket while one is running.
+const MAX_ORDERED_DOWNLOADS: usize = 4;
 const CLOSE_PROTOCOL: u16 = 1002;
 const CLOSE_POLICY: u16 = 1008;
 const CLOSE_TOO_BIG: u16 = 1009;
@@ -444,8 +447,35 @@ async fn data_socket(mut socket: WebSocket, state: AppState) {
     let mut abort = session.abort_signal();
     abort.mark_unchanged();
     let mut upload: Option<Upload> = None;
+    // Downloads ordered while one was running.
+    let mut ordered: VecDeque<(u32, u64)> = VecDeque::new();
 
     loop {
+        if let Some((id, bytes)) = ordered.pop_front() {
+            let reply = match check_size(&state, bytes) {
+                Some(err) => err,
+                None => {
+                    let payload = &state.measure.payload;
+                    let run = run_download(
+                        &mut sink,
+                        &mut stream,
+                        &mut abort,
+                        payload,
+                        &guard,
+                        (id, bytes),
+                        &mut ordered,
+                    );
+                    match run.await {
+                        ControlFlow::Continue(reply) => reply,
+                        ControlFlow::Break(()) => return,
+                    }
+                }
+            };
+            if send_msg(&mut sink, &reply).await.is_err() {
+                return;
+            }
+            continue;
+        }
         let frame = tokio::select! {
             frame = tokio::time::timeout(IDLE_TIMEOUT, stream.next()) => frame,
             changed = abort.changed() => {
@@ -521,24 +551,8 @@ async fn data_socket(mut socket: WebSocket, state: AppState) {
                 }
             }
             Incoming::Msg(ClientMsg::Download { id, bytes }) => {
-                if let Some(err) = check_size(&state, bytes) {
-                    Some(err)
-                } else {
-                    match run_download(
-                        &mut sink,
-                        &mut stream,
-                        &mut abort,
-                        &state.measure.payload,
-                        &guard,
-                        id,
-                        bytes,
-                    )
-                    .await
-                    {
-                        ControlFlow::Continue(reply) => Some(reply),
-                        ControlFlow::Break(()) => return,
-                    }
-                }
+                ordered.push_back((id, bytes));
+                None
             }
             Incoming::Msg(_) => Some(ServerMsg::error(
                 ErrorCode::BadRequest,
@@ -597,15 +611,16 @@ fn mbps(bytes: u64, ms: f64) -> f64 {
 }
 
 /// Sends `bytes` of payload, watching the socket (and the session's abort signal) for an
-/// `Abort`. Returns the message that ends the transfer, or `Break` if the socket is gone.
+/// `Abort`. Further downloads asked for meanwhile go to `ordered`; an abort drops them too.
+/// Returns the message that ends the transfer, or `Break` if the socket is gone.
 async fn run_download(
     sink: &mut SplitSink<WebSocket, Message>,
     stream: &mut SplitStream<WebSocket>,
     abort: &mut watch::Receiver<u64>,
     payload: &Payload,
     guard: &SocketGuard,
-    id: u32,
-    bytes: u64,
+    (id, bytes): (u32, u64),
+    ordered: &mut VecDeque<(u32, u64)>,
 ) -> ControlFlow<(), ServerMsg> {
     let session = guard.session().clone();
     let transfer = guard.begin_transfer();
@@ -640,6 +655,11 @@ async fn run_download(
                     Incoming::Msg(ClientMsg::Abort) => break false,
                     Incoming::Binary(b) => session.add_received(b.len() as u64),
                     Incoming::Other => {}
+                    Incoming::Msg(ClientMsg::Download { id, bytes })
+                        if ordered.len() < MAX_ORDERED_DOWNLOADS =>
+                    {
+                        ordered.push_back((id, bytes));
+                    }
                     _ => protocol_error = true,
                 },
             }
@@ -649,6 +669,7 @@ async fn run_download(
     session.touch();
     let server_ms = started.elapsed().as_secs_f64() * 1000.0;
     if !completed {
+        ordered.clear();
         tracing::debug!(session = %session.id(), id, "download aborted");
         return ControlFlow::Continue(aborted(id));
     }

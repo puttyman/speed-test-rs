@@ -21,10 +21,12 @@
 //!   250 ms of the step.
 //! - `Pause`: waits until the step's scheduled end. Before a `TimedTwoWay` it also opens
 //!   the connections of that stage, so the stage starts on the shared schedule.
-//! - `TimedTwoWay`: the loop of `TimedDownload` and the one of `TimedUpload` at the same
-//!   time, on separate connections. Its samples go into their own bucket
-//!   ([`TwoWayMeasurements`]), never into the ordinary ones. It ends at most
-//!   [`TWO_WAY_GRACE_MS`] late, and its failure never fails the run.
+//! - `TimedTwoWay`: a download and an upload at the same time, on separate connections. Both
+//!   run **without a pause** until the stage is cut off at its end: while one direction waited
+//!   between two requests, the other one would have the link to itself. The stage is always the
+//!   last step, so nothing needs its sockets any more. What was measured goes into its own
+//!   bucket ([`TwoWayMeasurements`]), never into the ordinary ones, and the stage's failure
+//!   never fails the run.
 //!
 //! Timed steps are exempt from the overall time cap (`Config::max_test_ms`):
 //! they end on their schedule, so a 5 min timed test runs in full. Each timed
@@ -42,8 +44,8 @@ use super::http_transport::HttpTransport;
 use super::js::{AbortFlag, EngineError, Result, location_origin, now, sleep, window};
 use super::loaded_latency::{live_loop, probe_loop};
 use super::util::{
-    TIMED_FIRST_BYTES, first_two_way_bytes, next_timed_size, stage_rtt, two_way_streams,
-    upload_duration_ms,
+    MAX_BUFFERED_BYTES, TIMED_FIRST_BYTES, next_timed_size, stage_readings, two_way_share,
+    two_way_streams, upload_duration_ms,
 };
 use super::ws_transport::{WsTransport, open};
 use super::{
@@ -52,16 +54,19 @@ use super::{
 use crate::model::profile::{Config, Direction, PhaseStatus, RampState, Step};
 use crate::model::protocol::{ClientMsg, Limits, Phase, Role};
 use crate::model::result::{
-    BandwidthPoint, ClientInfo, LoadedLatencySample, Measurements, RunResult, Transport,
-    TwoWayMeasurements, TwoWayRecord, TwoWaySample, summarize,
+    BandwidthPoint, ClientInfo, LoadedLatencySample, Measurements, ProgressSample, RunResult,
+    Transport, TwoWayMeasurements, TwoWayRecord, summarize,
 };
 
 /// Gap between probes of a timed latency step.
 const TIMED_LATENCY_GAP_MS: u32 = 50;
 /// No new request of a timed transfer starts this close to the step's end.
 const TIMED_MIN_REMAINING_MS: f64 = 30.0;
-/// Longest time a two-way stage may run past its schedule.
+/// How long a two-way stage waits past its schedule for a direction that hasn't finished a
+/// single request.
 const TWO_WAY_GRACE_MS: f64 = 3000.0;
+/// How often it looks whether that has happened.
+const TWO_WAY_GRACE_STEP_MS: u32 = 50;
 
 /// The measurement link of a run.
 pub enum Link {
@@ -91,6 +96,38 @@ impl Link {
         match self {
             Link::Ws(t) => t.progress(down),
             Link::Http(t) => t.progress(down),
+        }
+    }
+
+    /// Downloads over `streams` streams until it is dropped. `arrived` hears of finished
+    /// requests. Over HTTP, browsers slow the server down when they can't keep up, so there the
+    /// requests after the first may be as large as allowed.
+    async fn download_nonstop(
+        &self,
+        share: u64,
+        streams: u8,
+        cap: u64,
+        arrived: &dyn Fn(),
+    ) -> Result<()> {
+        match self {
+            Link::Ws(t) => t.download_nonstop(share, arrived).await,
+            Link::Http(t) => {
+                let mut size = share * u64::from(streams);
+                loop {
+                    t.download(size, streams).await?;
+                    arrived();
+                    size = cap;
+                }
+            }
+        }
+    }
+
+    /// Uploads over `streams` streams until it is dropped. `arrived` gets the size of each
+    /// request the server has confirmed.
+    async fn upload_nonstop(&self, share: u64, streams: u8, arrived: &dyn Fn(u64)) -> Result<()> {
+        match self {
+            Link::Ws(t) => t.upload_nonstop(share, arrived).await,
+            Link::Http(t) => t.upload_nonstop(share, streams, arrived).await,
         }
     }
 
@@ -150,14 +187,6 @@ struct Run<'a> {
     timed_clock: Cell<Option<f64>>,
     /// Most parallel streams the one-way transfers of this run used.
     streams_used: Cell<u8>,
-}
-
-/// One finished request of a two-way stage.
-struct TwoWayRequest {
-    /// Since the start of the stage.
-    start_ms: f64,
-    bytes: u64,
-    sample: Sample,
 }
 
 async fn run_inner(
@@ -462,9 +491,7 @@ impl Run<'_> {
         bypass: bool,
     ) -> Result<Sample> {
         let mut sample = self.link.transfer(dir, bytes, streams).await?;
-        // Round trips at the lowest idle RTT.
-        sample.duration_ms =
-            request_ms(&sample, stage_rtt(&[], &self.measurements.borrow().latency));
+        sample.duration_ms = self.request_ms(&sample);
         let point = BandwidthPoint::new(bytes, sample.duration_ms, sample.server_ms);
         self.measurements
             .borrow_mut()
@@ -591,19 +618,29 @@ impl Run<'_> {
         self.link.prepare_two_way(self.two_way_streams()).await
     }
 
+    /// The speed `dir` just had alone.
+    fn one_way_bps(&self, dir: Direction) -> Option<f64> {
+        let s = summarize(&self.measurements.borrow(), self.config());
+        match dir {
+            Direction::Download => s.download_bps,
+            Direction::Upload => s.upload_bps,
+        }
+    }
+
     /// Downloads and uploads at the same time for `duration_ms` (see the module docs).
     async fn two_way(&self, duration_ms: u32) -> PhaseStatus {
         let prepared = self.prepare_two_way().await;
         let end = self.timed_window(duration_ms).await;
         let begin = end - f64::from(duration_ms);
-        let (down, up) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        let received = Cell::new(false);
+        let confirmed = RefCell::new(Vec::new());
         let latency = RefCell::new(Vec::new());
         let outcome = match prepared {
             Ok(()) => {
                 self.request_start.set(now());
                 let main = try_join(
-                    self.two_way_loop(Direction::Download, begin, end, &down),
-                    self.two_way_loop(Direction::Upload, begin, end, &up),
+                    self.two_way_download(&received),
+                    self.two_way_upload(&confirmed),
                 );
                 let record = |rtt_ms: f64, transfer_elapsed_ms: f64| {
                     latency.borrow_mut().push(LoadedLatencySample {
@@ -621,10 +658,13 @@ impl Run<'_> {
                     // The probe channel failed: the stage goes on without it.
                     pending::<()>().await
                 };
-                // Whichever comes first: both directions are done, or time is up. What had
-                // finished by then is in the lists.
                 let cut_off = async {
-                    sleep((end + TWO_WAY_GRACE_MS - now()).max(0.0).ceil() as u32).await;
+                    sleep((end - now()).max(0.0).ceil() as u32).await;
+                    while (!received.get() || confirmed.borrow().is_empty())
+                        && now() < end + TWO_WAY_GRACE_MS
+                    {
+                        sleep(TWO_WAY_GRACE_STEP_MS).await;
+                    }
                 };
                 let (main, side, cut_off) = (pin!(main), pin!(side), pin!(cut_off));
                 let r = match select(select(main, side), cut_off).await {
@@ -636,28 +676,19 @@ impl Run<'_> {
             }
             Err(e) => Err(e),
         };
-        let (down, up, latency) = (down.into_inner(), up.into_inner(), latency.into_inner());
-        let status = if outcome.is_err() || (down.is_empty() && up.is_empty()) {
+        let (confirmed, latency) = (confirmed.into_inner(), latency.into_inner());
+        let status = if outcome.is_err() || (!received.get() && confirmed.is_empty()) {
             PhaseStatus::Failed
         } else {
             PhaseStatus::Done
         };
         let mut m = self.measurements.borrow_mut();
-        let rtts: Vec<f64> = latency.iter().map(|s| s.rtt_ms).collect();
-        let rtt = stage_rtt(&rtts, &m.latency);
-        let points = |requests: Vec<TwoWayRequest>| {
-            requests
-                .into_iter()
-                .map(|r| TwoWaySample {
-                    start_ms: r.start_ms,
-                    point: BandwidthPoint::new(
-                        r.bytes,
-                        request_ms(&r.sample, rtt),
-                        r.sample.server_ms,
-                    ),
-                })
-                .collect()
-        };
+        let (start, stop) = (begin - self.t0, end - self.t0);
+        let mut download = Vec::new();
+        if received.get() {
+            let all = m.progress(Direction::Download).iter();
+            download.extend(all.filter(|r| (start..=stop).contains(&r.t_ms)).copied());
+        }
         let ms = |t: f64| (t - self.t0).round().max(0.0) as u32;
         m.two_way = Some(TwoWayMeasurements {
             record: TwoWayRecord {
@@ -666,8 +697,8 @@ impl Run<'_> {
                 end_ms: ms(now()),
             },
             duration_ms,
-            download: points(down),
-            upload: points(up),
+            download,
+            upload: stage_readings(start, stop, confirmed),
             latency,
         });
         let s = summarize(&m, self.config());
@@ -680,55 +711,49 @@ impl Run<'_> {
         status
     }
 
-    /// One direction of a two-way stage: back-to-back requests until `end`, like
-    /// [`timed_transfer`](Self::timed_transfer). Finished requests go to `out` right away,
-    /// so a cut-off keeps them. When it ends, latency probes stop counting: from then on
-    /// only one direction is busy.
-    async fn two_way_loop(
-        &self,
-        dir: Direction,
-        begin: f64,
-        end: f64,
-        out: &RefCell<Vec<TwoWayRequest>>,
-    ) -> Result<()> {
+    /// The download of a two-way stage; ends only with an error. `received` is set once a
+    /// request has finished.
+    async fn two_way_download(&self, received: &Cell<bool>) -> Result<()> {
         let streams = self.two_way_streams();
+        let max = self.limits.max_bytes_per_request;
+        let share = two_way_share(self.one_way_bps(Direction::Download), streams, max);
         let cap = self.timed_cap(streams);
-        let (one_way_bps, idle_rtt) = {
-            let m = self.measurements.borrow();
-            let s = summarize(&m, self.config());
-            let bps = match dir {
-                Direction::Download => s.download_bps,
-                Direction::Upload => s.upload_bps,
-            };
-            (bps, stage_rtt(&[], &m.latency))
-        };
-        let mut size = first_two_way_bytes(one_way_bps, cap);
-        while end - now() >= TIMED_MIN_REMAINING_MS {
-            let start = now();
-            let sample = self.link.transfer(dir, size, streams).await?;
-            out.borrow_mut().push(TwoWayRequest {
-                start_ms: start - begin,
-                bytes: size,
-                sample,
-            });
-            size = next_timed_size(size, request_ms(&sample, idle_rtt), end - now(), cap);
-        }
-        self.request_start.set(f64::NAN);
-        Ok(())
+        let arrived = || received.set(true);
+        self.link
+            .download_nonstop(share, streams, cap, &arrived)
+            .await
     }
-}
 
-/// How long a request took. An upload is never shorter than the client saw, minus its round
-/// trips of `rtt`.
-fn request_ms(sample: &Sample, rtt: Option<f64>) -> f64 {
-    match sample.client_ms {
-        Some(_) => upload_duration_ms(
+    /// The upload of a two-way stage; ends only with an error. `confirmed` gets a reading for
+    /// every request that has arrived.
+    async fn two_way_upload(&self, confirmed: &RefCell<Vec<ProgressSample>>) -> Result<()> {
+        let streams = self.two_way_streams();
+        let max = u64::from(MAX_BUFFERED_BYTES);
+        let share = two_way_share(self.one_way_bps(Direction::Upload), streams, max);
+        let arrived = |bytes| {
+            let mut all = confirmed.borrow_mut();
+            let before = all.last().map_or(0, |r: &ProgressSample| r.bytes);
+            all.push(ProgressSample {
+                t_ms: now() - self.t0,
+                bytes: before + bytes,
+            });
+        };
+        self.link.upload_nonstop(share, streams, &arrived).await
+    }
+
+    /// How long a request took. An upload is never shorter than the client saw, minus its round
+    /// trips at the lowest idle RTT.
+    fn request_ms(&self, sample: &Sample) -> f64 {
+        if sample.client_ms.is_none() {
+            return sample.duration_ms;
+        }
+        let idle = &self.measurements.borrow().latency;
+        upload_duration_ms(
             sample.duration_ms,
             sample.client_ms,
             sample.round_trips,
-            rtt,
-        ),
-        None => sample.duration_ms,
+            idle.iter().copied().reduce(f64::min),
+        )
     }
 }
 

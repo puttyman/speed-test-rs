@@ -235,14 +235,25 @@ keeps its name.
 | `standard`, `extended` | 10 s |
 | `timed`, `concurrent` | `direction_ms`, like each direction alone (`concurrent` puts its usual pause before it) |
 
-- **Separate connections** for each direction (§5.5). Each direction runs the timed loop above;
-  both loops start together. Like other timed steps, the stage is exempt from the time cap.
-- The **first request** in each direction is sized from the one-way speed just measured
-  (`first_two_way_bytes`: what the link moves in 0.25 s), so that slow links also finish several
-  requests.
-- **Speed** = p90 of the requests, as for one direction, so "alone" and "two-way" compare like
-  with like. Requests that started in the first second (at most a fifth of the stage) don't
-  count, because the other direction was still getting up to speed; if none is left, all count.
+- **Separate connections** for each direction (§5.5). Both directions
+  start together and run **without a pause** until the stage is cut off at its end: while one
+  direction waited between two requests, the other one would have the link to itself. Like other
+  timed steps, the stage is exempt from the time cap.
+- **Requests** are small, and each stream has up to what it moves in 0.25 s at the one-way speed
+  on the way (`two_way_share`): a download stream always has three requests on order, and an
+  upload stream sends the next one without waiting for the reply. So neither pauses, and no long
+  queue builds up: browsers take in WebSocket data without slowing the server down, and send all
+  they hold before they close a socket. Over HTTP, downloads are large requests after the first, and uploads use 2 streams that
+  take turns, because one has to wait for each reply; HTTP uses 2 streams in both directions.
+- **Speed** = bytes moved per time, after the first second (at most a fifth of the stage), in which
+  the other direction is still getting up to speed. Downloads count what has arrived; uploads
+  count what **the server has confirmed**, because a browser counts data as sent when it has only
+  reached a buffer.
+- This is not the p90 of the requests, as for one direction (§5.5). On a shared link the requests
+  of one direction wait while the other runs, and each direction has its best moments at other
+  times, so two p90s add up to far more than the link carries (370 Mbps on a 300 Mbps link,
+  measured). On a steady link the p90 and the average of one direction are close, so "alone" and
+  "two-way" still compare well; on a very uneven one, the slowdown reads a few percent high.
 - **Nothing of the stage enters the ordinary numbers**: download, upload, peak, average, latency
   under load and the scores are the same with and without it.
 - **Comparable or not** (`RunResult::two_way_comparable`): `quick` only sends small requests, so
@@ -250,8 +261,8 @@ keeps its name.
   fewer of them in the stage. In both cases the UI shows the two-way speeds without "alone"
   values or a percentage.
 - **When it goes wrong**, only the stage fails (`two_way.status: failed`), and the run is saved
-  with its ordinary results. The stage is cut off **3 s** after its scheduled end; a direction
-  that finished no request by then has no two-way speed.
+  with its ordinary results. The stage waits up to **3 s** longer for a direction that hasn't
+  finished a single request; if it still hasn't, it has no two-way speed.
 
 ### 5.4 Latency and jitter (idle)
 
@@ -271,7 +282,8 @@ The **data WebSocket** carries one request at a time:
 - **Download**
   1. Client sends `{"t":"download","id":k,"bytes":N}`.
   2. Server streams binary frames of `chunk_size` bytes (default 64 KiB, last one shorter) until
-     it has sent N bytes, then sends `{"t":"download_done","id":k,"server_ms":…}`.
+     it has sent N bytes, then sends `{"t":"download_done","id":k,"server_ms":…}`. Up to 4
+     more downloads can be ordered meanwhile; they follow in order.
   3. Client timing runs from the **first byte** to the **last byte** received, which excludes
      request latency. Throughput = `N × 8 / duration` bps.
 - **Upload**
@@ -294,9 +306,9 @@ The **data WebSocket** carries one request at a time:
   socket that receives nothing for 30 s, so they can't be opened at the start of a long run.
 - The server accepts **16 data sockets** per session. The advertised `max_streams` (8) is the
   limit for **one direction**.
-- **Upload timing in the two-way stage**: `upload_done` has to wait behind the download, so the
-  round trip that is taken off an upload's time is the median measured **during the stage**
-  (`stage_rtt`), not the idle one. Uploads would read too slow otherwise.
+- **Uploads in the two-way stage** don't wait for `upload_done`: the client sends the next
+  request at once, and each reply confirms the bytes of one request (`stage_readings`). At most
+  a quarter second of data, and never more than 8 MiB, is queued per socket.
 
 ### 5.6 Loaded latency (bufferbloat)
 
@@ -344,7 +356,7 @@ HTTP:
   (`responseStart` → `responseEnd` for downloads, `requestStart` → `responseStart` minus server
   time for uploads).
 - Loaded latency in HTTP mode uses `GET /api/__down?bytes=0` probes.
-- The two-way stage uses at most **2 streams** for each direction: browsers open about six
+- The two-way stage uses **2 streams** for each direction, whatever the setting: browsers open about six
   HTTP/1.1 connections to one server, and the probes need one.
 - Packet loss always uses WebRTC, whichever transport is selected.
 
@@ -1128,7 +1140,7 @@ plainly: the test measures the slowest hop between the browser and the server.
 | UI and motion | Visual regression screenshots (light, dark, 360 px, reduced motion). Checks that the animation stays off the measurement path: a `quick` run with particles on and off gives results within 5%. | Playwright |
 | PWA | Manifest is valid, service worker registers over HTTPS (mkcert certificate in CI), the app shell loads offline, and `/api` and `/ws` requests are never served from cache | Playwright |
 | Multi-device | Simulated clients (tokio-tungstenite) for presence fan-out, group lifecycle, server byte-counter rates, fairness math (unit), overlap flagging; Playwright with 3 browser contexts for the panel and group flow | `cargo test --features ssr` + Playwright |
-| Two-way | The stage in every profile, its numbers and that it leaves the others alone (unit); one client that downloads and uploads on separate sockets, the 17th data socket refused, two-way groups and pages that are too old (integration); `two-way.spec.ts`: both directions overlap in time over WebSocket and HTTP, the switches, strip, graph and card, a group of two, and a proxy that stands in for a slow link with one budget for both directions, a refused connection and Stop (`slow-link.ts`) | `cargo test --features ssr` + Playwright |
+| Two-way | The stage in every profile, its numbers and that it leaves the others alone (unit); one client that downloads and uploads on separate sockets, the 17th data socket refused, two-way groups and pages that are too old (integration); `two-way.spec.ts`: both directions overlap in time over WebSocket and HTTP, the switches, strip, graph and card, a group of two, and a proxy that stands in for a slow link (one budget for both directions), a wired one (a budget for each) and a refused connection, and Stop (`slow-link.ts`) | `cargo test --features ssr` + Playwright |
 | Labels and history | First-run default label, last-label prefill, auto-save, chip selection, rename, compare deltas | Playwright + server integration |
 | Accuracy | Run behind `tc netem` / `tc tbf` in a test container (e.g. 100 Mbit, 20 ms delay, 1% loss) and assert results within ±10% | A CI job (Linux runner, privileged) or a manual script |
 | Binary smoke test | For each release target that can run on a CI runner (linux x86_64/arm64, macOS, Windows): copy the binary **alone** into an empty temp directory, start it, and check that `/`, `/api/health`, `/pkg/speed-test-rs.wasm` (`application/wasm`) and the CSS all return 200. Then run `healthcheck`. This catches missing embedded assets. | CI matrix |
