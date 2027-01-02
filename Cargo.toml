@@ -105,7 +105,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 socket2 = { version = "0.6", optional = true }
 # WebRTC packet-loss echo endpoint (SPEC §5.7). aws-lc-rs is str0m's default provider; dimpl
 # (str0m's DTLS) pulls aws-lc-rs in for certificate generation with every provider anyway.
-str0m = { version = "0.24.1", default-features = false, features = ["aws-lc-rs"], optional = true }
+str0m = { version = "0.26.0", default-features = false, features = ["aws-lc-rs"], optional = true }
 # Bundled SQLite (compiled in, no system libsqlite3). Runtime-checked queries only, so no
 # DATABASE_URL is needed at build time.
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "migrate", "macros"], optional = true }
