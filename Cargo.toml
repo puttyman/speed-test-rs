@@ -86,7 +86,7 @@ uuid = { version = "1.28", features = ["serde"] }
 
 # Server-only dependencies
 axum = { version = "0.8", features = ["ws"], optional = true }
-axum-server = { version = "0.8", features = ["tls-rustls-no-provider"], optional = true }
+axum-server = { version = "0.9", features = ["tls-rustls-no-provider"], optional = true }
 async-trait = { version = "0.1.92", optional = true }
 bytes = { version = "1.12", optional = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"], optional = true }
