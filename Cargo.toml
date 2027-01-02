@@ -99,7 +99,7 @@ if-addrs = { version = "0.15", optional = true }
 leptos_axum = { version = "0.8", optional = true }
 mime_guess = { version = "2", optional = true }
 open = { version = "5.4", optional = true }
-qrcode = { version = "0.14", default-features = false, optional = true }
+qrcode = { version = "0.15", default-features = false, optional = true }
 rust-embed = { version = "8.13", features = ["interpolate-folder-path"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"], optional = true }
 socket2 = { version = "0.6", optional = true }
