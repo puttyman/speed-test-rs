@@ -3,6 +3,8 @@
 
 use std::collections::VecDeque;
 
+use crate::model::result::{ProgressSample, TWO_WAY_HTTP_STREAMS};
+
 /// Size of the binary frames the client sends (SPEC §5.5).
 pub const CHUNK_BYTES: usize = 64 * 1024;
 
@@ -146,8 +148,92 @@ pub fn chunk_sizes(total: u64, chunk: u64) -> impl Iterator<Item = u64> {
 /// Timed steps grow the request size while requests are shorter than this.
 pub const TIMED_GROW_BELOW_MS: f64 = 250.0;
 
+/// Uploads of a two-way stage over HTTP grow while a request is shorter than this. They count
+/// only when they are finished, so they have to stay short.
+pub const TWO_WAY_GROW_BELOW_MS: f64 = 100.0;
+
 /// Smallest request size of a timed transfer.
 pub const TIMED_MIN_BYTES: u64 = 64 * 1024;
+
+const TWO_WAY_SHARE_S: f64 = 0.25;
+
+/// First request size of a timed transfer whose speed isn't known yet.
+pub const TIMED_FIRST_BYTES: u64 = 1_000_000;
+
+/// What each of the `streams` streams of a direction moves in a quarter second of a two-way
+/// stage, at the speed this direction had alone; at most `max`.
+///
+/// About as much as may be on the way in a stream, in a few requests. It has to be enough for a
+/// long round trip, and no more: browsers take in WebSocket data without slowing the server
+/// down (one endless download filled the memory of Firefox, and a long queue there delays
+/// uploads and timers), and they send all they hold before they close a socket, so a long
+/// upload queue would go on after the test.
+pub fn two_way_share(one_way_bps: Option<f64>, streams: u8, max: u64) -> u64 {
+    let all = match one_way_bps.filter(|b| b.is_finite() && *b > 0.0) {
+        Some(bps) => (bps / 8.0 * TWO_WAY_SHARE_S) as u64,
+        None => TIMED_FIRST_BYTES,
+    };
+    (all / u64::from(streams.max(1))).clamp(TIMED_MIN_BYTES.min(max), max.max(1))
+}
+
+/// Without a confirmation for this long, an upload counts as stalled. Shorter than
+/// [`SERIES_GAP_MS`](crate::model::result::SERIES_GAP_MS), so that the graph shows it as 0.
+const CONFIRM_SILENCE_MS: f64 = 900.0;
+
+/// A reading (time, bytes) of the upload counter in a stage that started at `start_ms` with
+/// `before` bytes, from the last confirmation of the server.
+///
+/// The browser's own counter would be wrong: it takes in data long before it has passed a slow
+/// link, so the live speed would start far too high and then drop to 0. The reading is as old as
+/// the confirmation, because what has arrived since isn't known until the next one.
+pub fn confirmed_reading(
+    now_ms: f64,
+    start_ms: f64,
+    before: u64,
+    last: Option<&ProgressSample>,
+) -> (f64, u64) {
+    let (t, bytes) = last.map_or((start_ms, 0), |r| (r.t_ms, r.bytes));
+    let silent = now_ms - t >= CONFIRM_SILENCE_MS;
+    (if silent { now_ms } else { t }, before + bytes)
+}
+
+/// The bytes a server has confirmed during a stage (`start_ms` to `stop_ms`), as readings of a
+/// counter that starts at 0. Empty when nothing was confirmed.
+///
+/// At the end, a request is usually still on its way, so the last reading is the last
+/// confirmation. But when the silence after it is longer than any before, the upload had
+/// stalled, and a reading at the end makes that time count.
+pub fn stage_readings(
+    start_ms: f64,
+    stop_ms: f64,
+    confirmed: Vec<ProgressSample>,
+) -> Vec<ProgressSample> {
+    if confirmed.is_empty() {
+        return confirmed;
+    }
+    let in_time = confirmed.partition_point(|r| r.t_ms <= stop_ms);
+    let at = |t_ms, bytes| ProgressSample { t_ms, bytes };
+    let mut out = vec![at(start_ms, 0)];
+    out.extend(&confirmed[..in_time]);
+    let last = out[out.len() - 1];
+    let gaps = out.windows(2).map(|w| w[1].t_ms - w[0].t_ms);
+    if stop_ms - last.t_ms > gaps.fold(0.0, f64::max) {
+        out.push(at(stop_ms, last.bytes));
+    }
+    out.extend(&confirmed[in_time..]);
+    out
+}
+
+/// Streams per direction of a two-way stage: as many as the one-way transfers used, and over
+/// HTTP always [`TWO_WAY_HTTP_STREAMS`]. An upload stream pauses after each request there, and the
+/// second one fills those pauses. Both directions get the same number.
+pub fn two_way_streams(one_way: u8, http: bool) -> u8 {
+    if http {
+        TWO_WAY_HTTP_STREAMS
+    } else {
+        one_way.max(1)
+    }
+}
 
 /// Size of the next request of a timed transfer: double while requests take
 /// less than [`TIMED_GROW_BELOW_MS`], but never more than the last request's
@@ -288,5 +374,68 @@ mod tests {
         assert_eq!(upload_duration_ms(5.0, Some(50.0), 1, None), 50.0);
         // Missing server time falls back to the client.
         assert_eq!(upload_duration_ms(0.0, Some(50.0), 1, Some(3.0)), 47.0);
+    }
+
+    #[test]
+    fn a_two_way_request_is_a_quarter_second_of_its_stream() {
+        let max = 8_000_000;
+        assert_eq!(two_way_share(Some(64e6), 1, max), 2_000_000);
+        assert_eq!(two_way_share(Some(64e6), 4, max), 500_000);
+        // Not too small on a slow link, not above the limit on a fast one.
+        assert_eq!(two_way_share(Some(1e6), 8, max), TIMED_MIN_BYTES);
+        assert_eq!(two_way_share(Some(10e9), 1, max), max);
+        assert_eq!(two_way_share(Some(1e6), 1, 1_000), 1_000);
+        for unknown in [None, Some(0.0), Some(f64::NAN)] {
+            assert_eq!(two_way_share(unknown, 2, max), 500_000);
+        }
+    }
+
+    #[test]
+    fn a_confirmed_reading_is_as_old_as_the_confirmation() {
+        let last = ProgressSample {
+            t_ms: 2_000.0,
+            bytes: 9,
+        };
+        let read = |now_ms| confirmed_reading(now_ms, 1_000.0, 5, Some(&last));
+        assert_eq!(read(2_050.0), (2_000.0, 14));
+        assert_eq!(read(2_899.0), (2_000.0, 14));
+        // The upload has stalled: the time counts.
+        assert_eq!(read(2_900.0), (2_900.0, 14));
+        // Nothing confirmed yet: the start of the stage.
+        assert_eq!(confirmed_reading(1_300.0, 1_000.0, 5, None), (1_000.0, 5));
+    }
+
+    #[test]
+    fn confirmed_uploads_cover_the_whole_stage() {
+        let at = |t_ms, bytes| ProgressSample { t_ms, bytes };
+        // The upload got nothing through after 3 s: the time until the end counts.
+        assert_eq!(
+            stage_readings(1_000.0, 11_000.0, vec![at(2_000.0, 5), at(4_000.0, 9)]),
+            vec![
+                at(1_000.0, 0),
+                at(2_000.0, 5),
+                at(4_000.0, 9),
+                at(11_000.0, 9)
+            ]
+        );
+        // The next one was still on its way at the end: measured up to the last one.
+        let steady = vec![at(4_000.0, 5), at(7_000.0, 9), at(9_000.0, 14)];
+        let mut readings = vec![at(1_000.0, 0)];
+        readings.extend(&steady);
+        assert_eq!(stage_readings(1_000.0, 11_000.0, steady), readings);
+        // The first confirmation came after the end.
+        assert_eq!(
+            stage_readings(1_000.0, 11_000.0, vec![at(12_000.0, 5)]),
+            vec![at(1_000.0, 0), at(11_000.0, 0), at(12_000.0, 5)]
+        );
+        assert_eq!(stage_readings(1_000.0, 11_000.0, vec![]), vec![]);
+    }
+
+    #[test]
+    fn streams_of_a_two_way_stage() {
+        assert_eq!(
+            [(8, false), (4, true), (1, true)].map(|(s, h)| two_way_streams(s, h)),
+            [8, 2, 2]
+        );
     }
 }

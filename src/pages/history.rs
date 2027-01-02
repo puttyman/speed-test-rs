@@ -14,6 +14,7 @@ use crate::components::icons;
 use crate::components::label_picker::clean_label;
 use crate::components::result_view::{SharedBadge, format_when, profile_label, shared_text};
 use crate::components::segmented::Segmented;
+use crate::components::two_way::pair_text;
 use crate::model::history::{GroupRecord, LabelSummary, RunSummary};
 use crate::model::result::{Concurrency, Transport};
 use crate::model::units::{PLACEHOLDER, format_ms, format_rate};
@@ -781,6 +782,21 @@ fn RunRow(h: History, run: RunSummary) -> impl IntoView {
                     <span class="visually-hidden">"Latency "</span>
                     {ms_text(s.latency_ms)}
                 </span>
+                {(s.two_way_download_bps.is_some() || s.two_way_upload_bps.is_some())
+                    .then(|| {
+                        view! {
+                            <span class="two-way-tag">
+                                {move || {
+                                    let pair = pair_text(
+                                        s.two_way_download_bps,
+                                        s.two_way_upload_bps,
+                                        ui.units.get(),
+                                    );
+                                    format!("Two-way · {pair}")
+                                }}
+                            </span>
+                        }
+                    })}
                 {shared.map(|d| view! { <SharedBadge detail=d/> })}
             </div>
             <div class="run-actions">

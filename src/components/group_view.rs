@@ -6,13 +6,14 @@
 use leptos::prelude::*;
 use uuid::Uuid;
 
-use super::charts::{Series, StackLayer, StackedArea};
+use super::charts::{AloneLine, Section, Series, StackLayer, StackedArea};
 use super::icons;
 use super::motion::reveal_style;
 use super::presence::{EVEN_FROM, fairness_label, use_presence};
-use crate::model::profile::Direction;
+use super::two_way::pair_text;
+use crate::model::profile::{Direction, PhaseStatus};
 use crate::model::protocol::{PeerState, Phase};
-use crate::model::result::{GroupMember, GroupResult};
+use crate::model::result::{GroupMember, GroupResult, TwoWayRecord};
 use crate::model::units::{PLACEHOLDER, format_ms, format_rate};
 use crate::ui_state::use_ui_state;
 
@@ -51,14 +52,85 @@ pub fn active_range(members: &[GroupMember], dir: Direction) -> Option<(u32, u32
     ))
 }
 
+/// The two-way stage of a group test, when it ran.
+fn two_way_stage(r: &GroupResult) -> Option<TwoWayRecord> {
+    r.two_way.filter(|t| t.status != PhaseStatus::Skipped)
+}
+
+/// The time range (ms) of both charts of a group test with a two-way stage, so that they
+/// line up: from just before the first data to the end of the stage. `None` without one:
+/// then each chart has its own range.
+pub fn shared_range(r: &GroupResult) -> Option<(f64, f64)> {
+    let stage = two_way_stage(r)?;
+    let start = [Direction::Download, Direction::Upload]
+        .into_iter()
+        .filter_map(|d| active_range(&r.members, d))
+        .map(|(a, _)| a)
+        .min()
+        .unwrap_or(stage.start_ms);
+    Some((f64::from(start), f64::from(stage.end_ms)))
+}
+
+/// The named parts of a group test with a two-way stage, with the members' total one-way
+/// speed in `dir` as a dashed line in that stage; empty without one.
+pub fn group_sections(r: &GroupResult, dir: Direction) -> Vec<Section> {
+    let Some(stage) = two_way_stage(r) else {
+        return Vec::new();
+    };
+    let one_way = [
+        ("Download", Direction::Download),
+        ("Upload", Direction::Upload),
+    ]
+    .into_iter()
+    .filter_map(|(label, d)| {
+        let busy = r
+            .members
+            .iter()
+            .flat_map(|m| &m.series)
+            .filter(|s| s.t_ms <= stage.start_ms && dir_value(s, d) > 0.0);
+        let end = busy.map(|s| s.t_ms).max()?;
+        let (start, _) = active_range(&r.members, d)?;
+        Some(Section {
+            label,
+            start_ms: f64::from(start),
+            end_ms: f64::from(end),
+            shaded: false,
+            alone: Vec::new(),
+        })
+    });
+    let total = match dir {
+        Direction::Download => r.aggregate_download_bps,
+        Direction::Upload => r.aggregate_upload_bps,
+    };
+    one_way
+        .chain(std::iter::once(Section {
+            label: "Two-way",
+            start_ms: f64::from(stage.start_ms),
+            end_ms: f64::from(stage.end_ms),
+            shaded: true,
+            alone: total
+                .filter(|v| *v > 0.0)
+                .map(|bps| AloneLine {
+                    series: None,
+                    bps,
+                    above: true,
+                })
+                .into_iter()
+                .collect(),
+        }))
+        .collect()
+}
+
 /// Stacked-area layers of each member's throughput in `dir` (series
-/// colors from `color`).
+/// colors from `color`), within `range` or else while anyone moved data.
 pub fn layers(
     members: &[GroupMember],
     dir: Direction,
+    range: Option<(f64, f64)>,
     color: impl Fn(usize, &GroupMember) -> Series,
 ) -> Vec<StackLayer> {
-    let Some((a, b)) = active_range(members, dir) else {
+    let own = || active_range(members, dir).map(|(a, b)| (f64::from(a), f64::from(b)));
+    let Some((a, b)) = range.or_else(own) else {
         return Vec::new();
     };
     members
@@ -71,7 +143,7 @@ pub fn layers(
             points: super::charts::stacked_area::smooth(
                 &m.series
                     .iter()
-                    .filter(|s| (a..=b).contains(&s.t_ms))
+                    .filter(|s| (a..=b).contains(&f64::from(s.t_ms)))
                     .map(|s| (f64::from(s.t_ms), dir_value(s, dir)))
                     .collect::<Vec<_>>(),
                 SMOOTH_SAMPLES,
@@ -86,12 +158,7 @@ pub fn layers(
 pub fn plan_progress(
     steps: &[crate::model::profile::Step],
     elapsed_ms: f64,
-) -> (
-    Vec<Option<crate::model::profile::PhaseStatus>>,
-    Option<usize>,
-    f64,
-) {
-    use crate::model::profile::PhaseStatus;
+) -> (Vec<Option<PhaseStatus>>, Option<usize>, f64) {
     let mut statuses = vec![None; steps.len()];
     let mut t = 0.0;
     for (i, s) in steps.iter().enumerate() {
@@ -104,6 +171,14 @@ pub fn plan_progress(
         t += d;
     }
     (statuses, None, 0.0)
+}
+
+/// The title of a pause before `next`.
+pub fn pause_title(next: Option<&crate::model::profile::Step>) -> &'static str {
+    match next {
+        Some(crate::model::profile::Step::TimedTwoWay { .. }) => "Switching to both directions",
+        _ => "Switching to upload",
+    }
 }
 
 /// Samples in the rolling mean of the stacked charts (4 x 250 ms).
@@ -132,7 +207,7 @@ pub fn use_group_total() -> Signal<Option<f64>> {
                     // Not in the pause: the server's rates cover the last second, so
                     // they are still falling there.
                     PeerState::Testing {
-                        phase: Phase::Download | Phase::Upload,
+                        phase: Phase::Download | Phase::Upload | Phase::TwoWay,
                         down_bps,
                         up_bps,
                         ..
@@ -160,8 +235,14 @@ pub fn GroupResultView(result: GroupResult, #[prop(optional)] me: Option<Uuid>) 
     let n = result.members.len();
     let complete = result.members.iter().filter(|m| !m.incomplete).count();
     let color = |i: usize, _: &GroupMember| Series::slot(i);
-    let down_layers = layers(&result.members, Direction::Download, color);
-    let up_layers = layers(&result.members, Direction::Upload, color);
+    let range = shared_range(&result);
+    let down_layers = layers(&result.members, Direction::Download, range, color);
+    let up_layers = layers(&result.members, Direction::Upload, range, color);
+    let down_sections = group_sections(&result, Direction::Download);
+    let up_sections = group_sections(&result, Direction::Upload);
+    let two_way = range.is_some();
+    let both_down = result.aggregate_two_way_download_bps;
+    let both_up = result.aggregate_two_way_upload_bps;
     let link = result.server_link_bps;
     let warn = result.bottleneck_warning;
     let members = result.members.clone();
@@ -199,6 +280,23 @@ pub fn GroupResultView(result: GroupResult, #[prop(optional)] me: Option<Uuid>) 
         }
     };
 
+    // Two more totals, after the one-way ones.
+    let two_way_total = move |label: &'static str, series: Series, value: Option<f64>, i: usize| {
+        view! {
+            <article class=format!("metric-tile {} reveal", series.class()) style=reveal_style(i)>
+                <header class="metric-head">
+                    <span class="metric-dot" aria-hidden="true"></span>
+                    <h3 class="metric-label">{label}</h3>
+                </header>
+                <p class="metric-value">
+                    <span class="value">{move || rate(value).0}</span>
+                    <span class="unit">{move || rate(value).1}</span>
+                </p>
+                <p class="metric-detail">"Both directions at once"</p>
+            </article>
+        }
+    };
+
     view! {
         <section class="group-result" aria-labelledby="group-result-title">
             <header class="group-result-head">
@@ -210,7 +308,7 @@ pub fn GroupResultView(result: GroupResult, #[prop(optional)] me: Option<Uuid>) 
                 </p>
             </header>
 
-            <div class="group-totals">
+            <div class="group-totals" class:has-two-way=two_way>
                 <article class="metric-tile series-download reveal" style=reveal_style(0)>
                     <header class="metric-head">
                         <span class="metric-dot" aria-hidden="true"></span>
@@ -233,6 +331,13 @@ pub fn GroupResultView(result: GroupResult, #[prop(optional)] me: Option<Uuid>) 
                     </p>
                     <p class="metric-detail">"Sum of every device"</p>
                 </article>
+                {two_way
+                    .then(|| {
+                        view! {
+                            {two_way_total("Two-way download", Series::Download, both_down, 2)}
+                            {two_way_total("Two-way upload", Series::Upload, both_up, 3)}
+                        }
+                    })}
                 <article class="metric-tile fairness-tile reveal" style=reveal_style(2)>
                     <header class="metric-head">
                         <h3 class="metric-label">"How evenly it was shared"</h3>
@@ -270,6 +375,8 @@ pub fn GroupResultView(result: GroupResult, #[prop(optional)] me: Option<Uuid>) 
                     <p class="card-sub">"Each device's throughput, stacked (1 s rolling average)."</p>
                     <StackedArea
                         layers=Signal::stored(down_layers)
+                        range=range
+                        sections=down_sections
                         aria_label="Download throughput of each device over time, stacked"
                         table_summary="Download values"
                     />
@@ -279,6 +386,8 @@ pub fn GroupResultView(result: GroupResult, #[prop(optional)] me: Option<Uuid>) 
                     <p class="card-sub">"Each device's throughput, stacked (1 s rolling average)."</p>
                     <StackedArea
                         layers=Signal::stored(up_layers)
+                        range=range
+                        sections=up_sections
                         aria_label="Upload throughput of each device over time, stacked"
                         table_summary="Upload values"
                     />
@@ -294,6 +403,7 @@ pub fn GroupResultView(result: GroupResult, #[prop(optional)] me: Option<Uuid>) 
                                 <th scope="col">"Device"</th>
                                 <th scope="col">"Download" <span class="th-sub">" · avg"</span></th>
                                 <th scope="col">"Upload" <span class="th-sub">" · avg"</span></th>
+                                {two_way.then(|| view! { <th scope="col">"Two-way"</th> })}
                                 <th scope="col" class="col-latency">"Latency under load"</th>
                             </tr>
                         </thead>
@@ -368,6 +478,32 @@ pub fn GroupResultView(result: GroupResult, #[prop(optional)] me: Option<Uuid>) 
                                             </th>
                                             <td data-label="Download">{cell(m.download_bps, m.download_share, m.download_peak_bps)}</td>
                                             <td data-label="Upload">{cell(m.upload_bps, m.upload_share, m.upload_peak_bps)}</td>
+                                            {two_way
+                                                .then(|| {
+                                                    view! {
+                                                        <td class="col-two-way" data-label="Two-way">
+                                                            <span class="share-value">
+                                                                {move || {
+                                                                    pair_text(
+                                                                        m.two_way_download_bps,
+                                                                        m.two_way_upload_bps,
+                                                                        ui.units.get(),
+                                                                    )
+                                                                }}
+                                                            </span>
+                                                            {m
+                                                                .two_way_latency_ms
+                                                                .map(|v| {
+                                                                    let (s, u) = format_ms(v);
+                                                                    view! {
+                                                                        <span class="share-peak">
+                                                                            {format!("{s} {u} latency")}
+                                                                        </span>
+                                                                    }
+                                                                })}
+                                                        </td>
+                                                    }
+                                                })}
                                             <td class="col-latency">{loaded}</td>
                                         </tr>
                                     }
@@ -401,6 +537,9 @@ mod tests {
             incomplete: false,
             download_peak_bps: None,
             upload_peak_bps: None,
+            two_way_download_bps: None,
+            two_way_upload_bps: None,
+            two_way_latency_ms: None,
             series: series
                 .iter()
                 .map(|&(t_ms, down_bps, up_bps)| RateSample {
@@ -430,7 +569,7 @@ mod tests {
         let m = [a, b];
         assert_eq!(active_range(&m, Direction::Download), Some((0, 750)));
         assert_eq!(active_range(&m, Direction::Upload), Some((1000, 1500)));
-        let l = layers(&m, Direction::Download, |i, _| Series::slot(i));
+        let l = layers(&m, Direction::Download, None, |i, _| Series::slot(i));
         assert_eq!(l.len(), 2);
         assert_eq!(l[0].points.len(), 4);
         assert_eq!(l[1].series, Series::Device(2));
@@ -438,6 +577,7 @@ mod tests {
             layers(
                 &[member("C", &[(0, 0.0, 0.0)])],
                 Direction::Upload,
+                None,
                 |i, _| Series::slot(i)
             )
             .is_empty()
@@ -446,7 +586,7 @@ mod tests {
 
     #[test]
     fn plan_progress_follows_the_clock() {
-        use crate::model::profile::{PhaseStatus, Profile};
+        use crate::model::profile::Profile;
         let steps = Profile::concurrent().steps; // 3 s, 10 s, 2 s, 10 s
         let (st, cur, p) = plan_progress(&steps, -500.0);
         assert_eq!((cur, p), (None, 0.0));
@@ -465,5 +605,84 @@ mod tests {
         assert_eq!(share_text(Some(0.4249)), "42%");
         assert_eq!(share_text(Some(1.2)), "100%");
         assert_eq!(share_text(None), PLACEHOLDER);
+    }
+
+    #[test]
+    fn the_pause_says_what_comes_next() {
+        use crate::model::profile::Step;
+        assert_eq!(
+            pause_title(Some(&Step::TimedUpload { duration_ms: 1 })),
+            "Switching to upload"
+        );
+        assert_eq!(
+            pause_title(Some(&Step::TimedTwoWay { duration_ms: 1 })),
+            "Switching to both directions"
+        );
+    }
+
+    /// Two devices, one sample per second (a sample's rate covers the second before it):
+    /// download at 4-13 s, upload at 16-25 s, both at 28-37 s.
+    fn two_way_group() -> GroupResult {
+        let series: Vec<(u32, f64, f64)> = (0..=37)
+            .map(|s| {
+                let both = (28..=37).contains(&s);
+                let on = |v: f64, busy: bool| if busy { v } else { 0.0 };
+                (
+                    s * 1000,
+                    on(300e6, both || (4..=13).contains(&s)),
+                    on(260e6, both || (16..=25).contains(&s)),
+                )
+            })
+            .collect();
+        let members = vec![member("A", &series), member("B", &series)];
+        GroupResult {
+            members,
+            aggregate_download_bps: Some(600e6),
+            aggregate_upload_bps: Some(520e6),
+            two_way: Some(TwoWayRecord {
+                status: PhaseStatus::Done,
+                start_ms: 27_000,
+                end_ms: 37_000,
+            }),
+            ..GroupResult::compute(Uuid::nil(), String::new(), 10_000, Vec::new(), None)
+        }
+    }
+
+    #[test]
+    fn both_group_charts_share_one_time_axis() {
+        let r = two_way_group();
+        assert_eq!(shared_range(&r), Some((3000.0, 37_000.0)));
+        let s = group_sections(&r, Direction::Download);
+        let spans: Vec<_> = s
+            .iter()
+            .map(|s| (s.label, s.start_ms, s.end_ms, s.shaded))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                ("Download", 3000.0, 13_000.0, false),
+                ("Upload", 15_000.0, 25_000.0, false),
+                ("Two-way", 27_000.0, 37_000.0, true)
+            ]
+        );
+        // The line is the total of the chart's own direction, alone.
+        let alone = |dir| {
+            group_sections(&r, dir)[2]
+                .alone
+                .iter()
+                .map(|a| (a.series, a.bps))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(alone(Direction::Download), [(None, 600e6)]);
+        assert_eq!(alone(Direction::Upload), [(None, 520e6)]);
+        // Every layer covers the whole axis.
+        let color = |i: usize, _: &GroupMember| Series::slot(i);
+        let l = layers(&r.members, Direction::Upload, shared_range(&r), color);
+        assert_eq!(l[1].points.first().unwrap().0, 3000.0);
+        assert_eq!(l[1].points.last().unwrap().0, 37_000.0);
+
+        let without = GroupResult { two_way: None, ..r };
+        assert_eq!(shared_range(&without), None);
+        assert!(group_sections(&without, Direction::Download).is_empty());
     }
 }

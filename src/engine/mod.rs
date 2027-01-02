@@ -136,6 +136,13 @@ mod api {
             direction: Direction,
             ms: f64,
         },
+        /// What the two-way stage measured, just before its `PhaseFinished`. All `None` when
+        /// it failed. During the stage there are only `Live` events, for both directions.
+        TwoWay {
+            download_bps: Option<f64>,
+            upload_bps: Option<f64>,
+            latency_ms: Option<f64>,
+        },
         /// Packet loss counts, when a probe ran.
         PacketLoss(PacketLossCounts),
         PhaseFinished {

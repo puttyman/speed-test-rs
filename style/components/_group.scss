@@ -36,6 +36,41 @@
 	.metric-value .value {
 		font-size: clamp(2rem, 1.4rem + 2vw, 3rem);
 	}
+
+	// Four totals in a row (two on small screens), and the sharing below them.
+	&.has-two-way {
+		grid-template-columns: repeat(4, minmax(0, 1fr));
+
+		@media (max-width: 1020px) {
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+		}
+
+		.metric-value .value {
+			font-size: clamp(1.75rem, 1.2rem + 1.6vw, 2.5rem);
+		}
+
+		.metric-label {
+			@media (max-width: 480px) {
+				font-size: var(--text-xs);
+			}
+		}
+
+		.fairness-tile {
+			display: grid;
+			grid-column: 1 / -1;
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+			gap: var(--space-4) var(--space-8);
+
+			@media (max-width: 640px) {
+				grid-template-columns: minmax(0, 1fr);
+			}
+
+			.metric-head {
+				grid-column: 1 / -1;
+				margin-bottom: 0;
+			}
+		}
+	}
 }
 
 .fairness-tile {
@@ -222,6 +257,11 @@
 		white-space: nowrap;
 	}
 
+	.col-two-way .share-peak {
+		display: block;
+		margin-top: 4px;
+	}
+
 	tr.is-incomplete {
 		.share-value,
 		.member-name {
@@ -264,7 +304,8 @@
 			border-bottom: 0;
 		}
 
-		th[scope="row"] {
+		th[scope="row"],
+		.col-two-way {
 			grid-column: 1 / -1;
 		}
 

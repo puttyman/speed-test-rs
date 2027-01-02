@@ -23,6 +23,7 @@ pub const INFO_LATENCY: &str =
 /// The test page shows both in one cell.
 pub const INFO_LATENCY_JITTER: &str = "The time a small message takes to reach the server and come back, on an idle network. Jitter is how much that varies.";
 pub const INFO_JITTER: &str = "How much latency varies between measurements.";
+pub const INFO_TWO_WAY: &str = "Download and upload at the same time, like loading a file while sending a video. On Wi-Fi both share the same air, so each is often slower than alone.";
 pub const INFO_LOSS: &str = "The share of small WebRTC packets that never arrived.";
 
 /// `"10 Oct 2026, 14:02 UTC"` from an RFC 3339 UTC timestamp (the server's
@@ -344,6 +345,8 @@ pub fn series_points(r: &RunResult) -> Vec<super::charts::LivePoint> {
 pub fn ThroughputCard(#[prop(into)] result: Signal<Option<RunResult>>) -> impl IntoView {
     let points =
         Signal::derive(move || result.with(|r| r.as_ref().map(series_points).unwrap_or_default()));
+    let two_way =
+        Signal::derive(move || result.with(|r| r.as_ref().and_then(super::two_way::overlay)));
     view! {
         <Show when=move || points.with(|p| !p.is_empty())>
             <section class="card live-card reveal" style=reveal_style(5) aria-label="Throughput over time">
@@ -351,6 +354,7 @@ pub fn ThroughputCard(#[prop(into)] result: Signal<Option<RunResult>>) -> impl I
                     points=points
                     ticks=Signal::stored(Vec::new())
                     empty_text=Signal::stored(String::new())
+                    two_way=two_way
                 />
             </section>
         </Show>

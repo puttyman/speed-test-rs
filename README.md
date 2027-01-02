@@ -7,11 +7,27 @@ A free, self-hosted speed test for your home or office network. Run it on any ma
 ## Features
 
 - **Download, upload, latency, jitter and packet loss**, plus latency under load ("bufferbloat") and a rating for streaming, gaming and video calls.
+- **Two-way speed test**: download and upload at the same time, as in real use. See below.
 - **Test together** (multi-device): see below.
 - **See every connected device.** Each open browser shows up live with its name and its current download or upload speed.
 - **History and compare.** Every run is saved under a label like "Kitchen" or "Office desk", so you can compare rooms, routers or before/after changes.
 - **Runs anywhere.** One small binary for Linux, macOS, Windows and Raspberry Pi, or a Docker image. No accounts, no cloud, no external fonts or CDN.
 - **Installable** as an app on phones (PWA), with light and dark themes.
+
+## Two-way speed test: download and upload at the same time
+
+In real life both directions are busy at once: a file is downloading while your video uploads to YouTube, or a backup runs during a call. Testing one direction after the other doesn't show what happens then. The **two-way speed test** runs both at the same time, after the ordinary test, and shows how much each direction slows down and how long the delay gets.
+
+1. Switch on **Two-way speed test** under the Start button (or in the settings). It is off by default and adds about 10 seconds.
+2. Press **Start**. Both streams run at once at the end of the test.
+3. The result puts each speed alone next to its two-way speed, in one sentence and on the graph.
+
+On Wi-Fi, both directions share the same air, so lower two-way speeds are normal. Use it to compare rooms, routers and devices under such a load. It works in **Test together** too, for many devices at once.
+
+<p>
+  <img src="docs/screenshots/two-way.png" alt="Result of a two-way test: a graph with download alone, upload alone and both at once, and how much each direction slowed down" width="49%">
+  <img src="docs/screenshots/two-way-running.png" alt="The two-way stage running: a download stream and an upload stream at the same time, with both live speeds" width="49%">
+</p>
 
 ## Test together: load your network from many devices at once
 

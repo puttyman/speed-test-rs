@@ -3,12 +3,14 @@
 //!
 //! Lifecycle and messages (all on control sockets):
 //!
-//! 1. `GroupCreate{direction_ms?}` → a new group in `Forming` with the sender as host (it
+//! 1. `GroupCreate{direction_ms?, two_way?}` → a new group in `Forming` with the sender as host (it
 //!    leaves any other group first). `direction_ms` is the download (and upload) time the
 //!    host chose, clamped to [`MIN_DIRECTION_MS`]`..=`[`MAX_DIRECTION_MS`] (2 s – 5 min);
 //!    without it, `--group-test-seconds` (default 10 s). The host gets `GroupUpdate`; every
 //!    other control socket gets `GroupInvite{group, host: <host device name>, direction_ms}`.
-//!    Every `GroupUpdate` carries the group's `direction_ms`.
+//!    Every `GroupUpdate` carries the group's `direction_ms`. With `two_way` the plan ends
+//!    with a stage that downloads and uploads at once; the invite and every update then say
+//!    `two_way: true`. Pages from before 0.4.0 can't read such a plan, so they can't join.
 //! 2. `GroupJoin{group}` → the sender joins (leaving any other group); every member gets
 //!    `GroupUpdate{group, host, members, state}`. Joining a group that isn't forming is a
 //!    `Conflict`, an unknown group `NotFound`.
@@ -17,8 +19,9 @@
 //!    starting group, the group is `Cancelled`; for a forming group every control socket gets
 //!    that update, because they were all invited. Once the group is `Running`, a member who
 //!    leaves (host included) is only marked incomplete, so the others' measurement survives.
-//! 4. `GroupStart{direction_ms?}` (host only, `Conflict` otherwise; at least
-//!    [`MIN_MEMBERS`] members; a `direction_ms` replaces the group's length, same clamp) →
+//! 4. `GroupStart{direction_ms?, two_way?}` (host only, `Conflict` otherwise; at least
+//!    [`MIN_MEMBERS`] members; a `direction_ms` replaces the group's length, same clamp, and
+//!    `two_way` its two-way choice; `Conflict` if a member's page is too old for it) →
 //!    every member gets `GroupStart{group, starts_in_ms: 3000, plan}` (`Profile::concurrent_for`
 //!    with the group's length)
 //!    and `GroupUpdate{state: Starting}` (sent to every control socket, which ends the
@@ -30,8 +33,10 @@
 //!    10 s upload). The first [`RAMP_SKIP_MS`] of each transfer window is ignored (TCP
 //!    ramp-up and the clients' request-size growth), so a member's throughput is
 //!    `Δbytes × 8 / Δt` over the remaining 9 s, with counters linearly interpolated at the
-//!    window edges.
-//! 6. After the plan, the server waits up to [`RESULT_GRACE`] for the members' runs to be
+//!    window edges. A two-way stage (after another pause) is measured the same way, in both
+//!    directions over its own window.
+//! 6. After the plan, the server waits up to [`RESULT_GRACE`] ([`TWO_WAY_GRACE`] longer after
+//!    a two-way stage) for the members' runs to be
 //!    posted (`POST /api/runs?session=`), which carry each device's loaded latency (the
 //!    server can't time the clients' probes). It then computes [`GroupResult::compute`]
 //!    (aggregate, shares, Jain's fairness, server bottleneck), sends
@@ -46,6 +51,7 @@
 //! With presence off (`--no-presence`), every group message is answered with
 //! `Error{NotFound, "presence disabled"}`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::ops::Range;
@@ -60,9 +66,10 @@ use super::config::Config;
 use super::presence::{UNKNOWN_DEVICE, peer_of};
 use super::sessions::{SAMPLE_INTERVAL, Session, SessionRegistry};
 use super::storage::Storage;
-use crate::model::profile::{Profile, Step};
+use crate::model::profile::{PhaseStatus, Profile, Step};
 use crate::model::protocol::{ErrorCode, GroupState, Peer, ServerMsg};
-use crate::model::result::{GroupMemberInput, GroupResult, RateSample, RunResult};
+use crate::model::result::{GroupMemberInput, GroupResult, RateSample, RunResult, TwoWayRecord};
+use crate::model::units::join_names;
 
 /// Countdown between `GroupStart` and the start of the plan.
 pub const COUNTDOWN_MS: u32 = 3000;
@@ -72,6 +79,10 @@ pub const MIN_MEMBERS: usize = 2;
 pub const FORMING_TTL: Duration = Duration::from_secs(5 * 60);
 /// How long to wait after the plan for the members' posted runs (loaded latency).
 pub const RESULT_GRACE: Duration = Duration::from_secs(5);
+/// How much longer that wait is with a two-way stage, which may end this late.
+pub const TWO_WAY_GRACE: Duration = Duration::from_secs(3);
+/// First protocol version whose pages can read a plan with a two-way stage.
+const TWO_WAY_PROTOCOL: u32 = 2;
 /// Extra safety margin before a group that never finished is cancelled.
 pub const STUCK_GRACE: Duration = Duration::from_secs(5);
 /// Finished and cancelled groups are kept this long (for late `POST /api/runs`).
@@ -92,6 +103,21 @@ pub fn group_direction_ms(requested: Option<u32>, default_ms: u32) -> u32 {
         .clamp(MIN_DIRECTION_MS, MAX_DIRECTION_MS)
 }
 
+/// The plan of a group with `direction_ms` each way.
+fn group_plan(direction_ms: u32, two_way: bool) -> Profile {
+    let plan = Profile::concurrent_for(direction_ms);
+    if two_way { plan.with_two_way() } else { plan }
+}
+
+/// How long to wait for the members' runs after `plan`.
+fn result_grace(plan: &Profile) -> Duration {
+    if plan.has_two_way() {
+        RESULT_GRACE + TWO_WAY_GRACE
+    } else {
+        RESULT_GRACE
+    }
+}
+
 /// A posted run is attributed to a finished group only this long after it ended.
 const REPORT_WINDOW: Duration = Duration::from_secs(2 * 60);
 
@@ -99,25 +125,31 @@ const REPORT_WINDOW: Duration = Duration::from_secs(2 * 60);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupError {
     pub code: ErrorCode,
-    pub message: &'static str,
+    pub message: Cow<'static, str>,
 }
 
 impl GroupError {
     /// The `Error` frame for this refusal.
     pub fn to_msg(&self) -> ServerMsg {
-        ServerMsg::error(self.code, self.message)
+        ServerMsg::error(self.code, self.message.clone())
     }
 }
 
-fn err(code: ErrorCode, message: &'static str) -> GroupError {
-    GroupError { code, message }
+fn err(code: ErrorCode, message: impl Into<Cow<'static, str>>) -> GroupError {
+    GroupError {
+        code,
+        message: message.into(),
+    }
 }
 
-/// Loaded latency reported by a member's posted run.
+/// What only the device itself knows, reported by a member's posted run.
 #[derive(Debug, Clone, Copy, Default)]
 struct Report {
     down_loaded_latency_ms: Option<f64>,
     up_loaded_latency_ms: Option<f64>,
+    two_way_latency_ms: Option<f64>,
+    /// Its two-way stage broke off.
+    two_way_failed: bool,
 }
 
 struct Group {
@@ -236,6 +268,14 @@ impl Groups {
         }
     }
 
+    /// Whether the page of `session` can read a plan with a two-way stage.
+    fn knows_two_way(&self, session: Uuid) -> bool {
+        self.inner
+            .registry
+            .snapshot_of(session)
+            .is_some_and(|s| s.protocol >= TWO_WAY_PROTOCOL)
+    }
+
     fn device_name(&self, session: Uuid) -> String {
         self.inner
             .registry
@@ -275,6 +315,7 @@ impl Groups {
                         members,
                         state: g.state,
                         direction_ms: Some(g.direction_ms),
+                        two_way: g.plan.has_two_way().then_some(true),
                     },
                 )
             })
@@ -354,9 +395,15 @@ impl Groups {
         tracing::info!(group = %g.id, "group test cancelled");
     }
 
-    /// `GroupCreate{direction_ms}` from `host`.
-    pub fn create(&self, host: Uuid, direction_ms: Option<u32>) -> Result<Uuid, GroupError> {
+    /// `GroupCreate{direction_ms, two_way}` from `host`.
+    pub fn create(
+        &self,
+        host: Uuid,
+        direction_ms: Option<u32>,
+        two_way: Option<bool>,
+    ) -> Result<Uuid, GroupError> {
         self.check_enabled()?;
+        let two_way = two_way.unwrap_or(false);
         let direction_ms = group_direction_ms(direction_ms, self.inner.default_direction_ms);
         let id = Uuid::now_v7();
         let mut map = self.lock();
@@ -372,7 +419,7 @@ impl Groups {
             plan_end: None,
             done_at: None,
             direction_ms,
-            plan: Profile::concurrent_for(direction_ms),
+            plan: group_plan(direction_ms, two_way),
             reports: HashMap::new(),
             task: None,
         };
@@ -384,13 +431,14 @@ impl Groups {
             group: id,
             host: self.device_name(host),
             direction_ms: Some(direction_ms),
+            two_way: two_way.then_some(true),
         };
         for (session, tx) in self.inner.registry.control_senders() {
             if session != host {
                 let _ = tx.try_send(invite.clone());
             }
         }
-        tracing::info!(group = %id, %host, direction_ms, "group test created");
+        tracing::info!(group = %id, %host, direction_ms, two_way, "group test created");
         Ok(id)
     }
 
@@ -411,6 +459,12 @@ impl Groups {
                 drop(map);
                 self.deliver(out);
                 return Ok(());
+            }
+            Some(g) if g.plan.has_two_way() && !self.knows_two_way(session) => {
+                return Err(err(
+                    ErrorCode::Conflict,
+                    "Reload this page to join the two-way test",
+                ));
             }
             Some(_) => {}
         }
@@ -448,11 +502,13 @@ impl Groups {
         }
     }
 
-    /// `GroupStart{direction_ms}` from `session`.
+    /// `GroupStart{direction_ms, two_way}` from `session`. A refused start leaves the group
+    /// as it was.
     pub fn start(
         &self,
         session: Uuid,
         direction_ms: Option<u32>,
+        two_way: Option<bool>,
         ctx: StartContext,
     ) -> Result<(), GroupError> {
         self.check_enabled()?;
@@ -475,10 +531,29 @@ impl Groups {
                 "at least two devices are needed to test together",
             ));
         }
+        let two_way = two_way.unwrap_or_else(|| g.plan.has_two_way());
+        if two_way {
+            let old: Vec<String> = g
+                .members
+                .iter()
+                .filter(|m| !self.knows_two_way(**m))
+                .map(|m| self.device_name(*m))
+                .collect();
+            if !old.is_empty() {
+                let they_are = if old.len() == 1 { "it is" } else { "they are" };
+                return Err(err(
+                    ErrorCode::Conflict,
+                    format!(
+                        "Reload the page on {} first: {they_are} too old for the two-way test",
+                        join_names(&old)
+                    ),
+                ));
+            }
+        }
         if let Some(ms) = direction_ms {
             g.direction_ms = group_direction_ms(Some(ms), self.inner.default_direction_ms);
-            g.plan = Profile::concurrent_for(g.direction_ms);
         }
+        g.plan = group_plan(g.direction_ms, two_way);
         let now = Instant::now();
         let start_at = now + Duration::from_millis(u64::from(COUNTDOWN_MS));
         let plan_ms = plan_duration_ms(&g.plan);
@@ -514,6 +589,7 @@ impl Groups {
             group = %g.id,
             members = g.members.len(),
             direction_ms = g.direction_ms,
+            two_way,
             "group test starting"
         );
         drop(map);
@@ -545,6 +621,8 @@ impl Groups {
         g.reports.entry(session).or_insert(Report {
             down_loaded_latency_ms: run.summary.down_loaded_latency_ms,
             up_loaded_latency_ms: run.summary.up_loaded_latency_ms,
+            two_way_latency_ms: run.summary.two_way_latency_ms,
+            two_way_failed: run.two_way.is_some_and(|t| t.status == PhaseStatus::Failed),
         });
         Some(g.id)
     }
@@ -563,7 +641,7 @@ impl Groups {
                 GroupState::Forming => now.saturating_duration_since(g.created) >= FORMING_TTL,
                 GroupState::Starting | GroupState::Running => g
                     .plan_end
-                    .is_some_and(|end| now >= end + RESULT_GRACE + STUCK_GRACE),
+                    .is_some_and(|end| now >= end + result_grace(&g.plan) + STUCK_GRACE),
                 _ => false,
             };
             if expired {
@@ -624,24 +702,34 @@ pub fn plan_duration_ms(plan: &Profile) -> u64 {
         .sum()
 }
 
-/// The download and upload windows of `plan` (ms from the start), from the step durations.
-/// Only the first timed download and upload count. Steps without a fixed duration (sized
-/// transfers, packet loss) end the schedule: nothing after them can be aligned.
-pub fn transfer_windows(plan: &Profile) -> (Option<Range<u64>>, Option<Range<u64>>) {
+/// When a plan moves data, in ms from its start.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Windows {
+    pub down: Option<Range<u64>>,
+    pub up: Option<Range<u64>>,
+    /// Both directions at once.
+    pub two_way: Option<Range<u64>>,
+}
+
+/// The transfer windows of `plan`, from the step durations. Only the first timed step of
+/// each kind counts. Steps without a fixed duration (sized transfers, packet loss) end the
+/// schedule: nothing after them can be aligned.
+pub fn transfer_windows(plan: &Profile) -> Windows {
     let mut t = 0u64;
-    let (mut down, mut up) = (None, None);
+    let mut w = Windows::default();
     for step in &plan.steps {
         let Some(d) = step.duration_ms().map(u64::from) else {
             break;
         };
         match step {
-            Step::TimedDownload { .. } if down.is_none() => down = Some(t..t + d),
-            Step::TimedUpload { .. } if up.is_none() => up = Some(t..t + d),
+            Step::TimedDownload { .. } if w.down.is_none() => w.down = Some(t..t + d),
+            Step::TimedUpload { .. } if w.up.is_none() => w.up = Some(t..t + d),
+            Step::TimedTwoWay { .. } if w.two_way.is_none() => w.two_way = Some(t..t + d),
             _ => {}
         }
         t += d;
     }
-    (down, up)
+    w
 }
 
 /// Cumulative counters of one member: `(ms since start, bytes sent, bytes received)`.
@@ -780,7 +868,7 @@ async fn run_group(
     }
 
     // Give the members a moment to post their runs (loaded latency).
-    let grace_end = Instant::now() + RESULT_GRACE;
+    let grace_end = Instant::now() + result_grace(&plan);
     loop {
         let reports = groups.reports(id);
         let all = members
@@ -795,7 +883,11 @@ async fn run_group(
     let reports = groups.reports(id);
     let left = groups.left_members(id);
 
-    let (down_w, up_w) = transfer_windows(&plan);
+    let Windows {
+        down: down_w,
+        up: up_w,
+        two_way: two_way_w,
+    } = transfer_windows(&plan);
     let inputs = members
         .iter()
         .enumerate()
@@ -804,6 +896,14 @@ async fn run_group(
             let device = snap.as_ref().and_then(|s| s.device.clone());
             let report = reports.get(session).copied().unwrap_or_default();
             let s = &samples[i];
+            // A device whose stage failed, or that moved nothing, has no two-way speed.
+            let two_way_bps = |pick: fn(&(f64, u64, u64)) -> u64| {
+                two_way_w
+                    .as_ref()
+                    .filter(|_| !report.two_way_failed)
+                    .and_then(|w| window_bps(s, w, pick))
+                    .filter(|bps| *bps > 0.0)
+            };
             GroupMemberInput {
                 session: *session,
                 device_name: device
@@ -819,10 +919,24 @@ async fn run_group(
                 series: series(s),
                 download_peak_bps: down_w.as_ref().and_then(|w| window_peak_bps(s, w, |x| x.1)),
                 upload_peak_bps: up_w.as_ref().and_then(|w| window_peak_bps(s, w, |x| x.2)),
+                two_way_download_bps: two_way_bps(|x| x.1),
+                two_way_upload_bps: two_way_bps(|x| x.2),
+                two_way_latency_ms: report.two_way_latency_ms,
             }
         })
         .collect();
-    let result = GroupResult::compute(id, rfc3339_now(), total_ms, inputs, link_bps);
+    let mut result = GroupResult::compute(id, rfc3339_now(), total_ms, inputs, link_bps);
+    let measured = result.aggregate_two_way_download_bps.is_some()
+        || result.aggregate_two_way_upload_bps.is_some();
+    result.two_way = two_way_w.map(|w| TwoWayRecord {
+        status: if measured {
+            PhaseStatus::Done
+        } else {
+            PhaseStatus::Failed
+        },
+        start_ms: w.start as u32,
+        end_ms: w.end as u32,
+    });
     if !groups.transition(id, GroupState::Finished) {
         return;
     }
@@ -947,12 +1061,28 @@ mod tests {
 
     #[test]
     fn windows_of_the_concurrent_plan() {
-        let (down, up) = transfer_windows(&Profile::concurrent());
-        assert_eq!(down, Some(3000..13_000));
-        assert_eq!(up, Some(15_000..25_000));
+        let w = transfer_windows(&Profile::concurrent());
+        assert_eq!(w.down, Some(3000..13_000));
+        assert_eq!(w.up, Some(15_000..25_000));
         assert_eq!(plan_duration_ms(&Profile::concurrent()), 25_000);
-        let (d, u) = transfer_windows(&Profile::standard());
-        assert!(d.is_none() && u.is_none());
+        let w = transfer_windows(&Profile::standard());
+        assert!(w.down.is_none() && w.up.is_none());
+    }
+
+    #[test]
+    fn windows_with_two_way() {
+        let plan = Profile::concurrent().with_two_way();
+        let w = transfer_windows(&plan);
+        assert_eq!(
+            (w.down, w.up, w.two_way),
+            (
+                Some(3000..13_000),
+                Some(15_000..25_000),
+                Some(27_000..37_000)
+            )
+        );
+        assert_eq!(plan_duration_ms(&plan), 37_000);
+        assert_eq!(transfer_windows(&Profile::concurrent()).two_way, None);
     }
 
     #[test]

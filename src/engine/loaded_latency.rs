@@ -11,15 +11,13 @@ use crate::model::profile::Direction;
 use crate::model::result::Measurements;
 
 /// Every `throttle_ms`, while a request is running (`request_start` is not
-/// NaN), sends one probe and records its RTT with the request's elapsed time
-/// at send. Returns when the probe channel fails.
+/// NaN), sends one probe and passes its RTT and the request's elapsed time
+/// at send to `record`. Returns when the probe channel fails.
 pub async fn probe_loop(
     link: &Link,
-    direction: Direction,
     throttle_ms: u32,
     request_start: &Cell<f64>,
-    measurements: &RefCell<Measurements>,
-    emit: &dyn Fn(EngineEvent),
+    record: &dyn Fn(f64, f64),
 ) {
     loop {
         sleep(throttle_ms).await;
@@ -29,36 +27,32 @@ pub async fn probe_loop(
         }
         let elapsed = now() - started;
         match link.ping().await {
-            Ok(ms) => {
-                measurements
-                    .borrow_mut()
-                    .push_loaded_latency(direction, ms, elapsed);
-                emit(EngineEvent::LoadedLatency { direction, ms });
-            }
+            Ok(ms) => record(ms, elapsed),
             Err(_) => return,
         }
     }
 }
 
-/// Emits [`EngineEvent::Live`] every [`LIVE_INTERVAL_MS`] from the link's
-/// cumulative byte counter, and records each reading (time since `t0`) in
+/// Emits [`EngineEvent::Live`] every [`LIVE_INTERVAL_MS`] from `reading`, the cumulative byte
+/// counter with its time since the run started, and records each new reading in
 /// `measurements` for the throughput series and the timed peak/average.
 /// Never returns.
 pub async fn live_loop(
-    link: &Link,
     direction: Direction,
-    t0: f64,
+    reading: &dyn Fn() -> (f64, u64),
     measurements: &RefCell<Measurements>,
     emit: &dyn Fn(EngineEvent),
 ) {
     let mut meter = LiveMeter::new();
+    let mut last = f64::NEG_INFINITY;
     loop {
-        let (t, bytes) = (now(), link.progress(direction));
-        measurements
-            .borrow_mut()
-            .push_progress(direction, t - t0, bytes);
-        if let Some(bps) = meter.push(t, bytes) {
-            emit(EngineEvent::Live { direction, bps });
+        let (t, bytes) = reading();
+        if t > last {
+            last = t;
+            measurements.borrow_mut().push_progress(direction, t, bytes);
+            if let Some(bps) = meter.push(t, bytes) {
+                emit(EngineEvent::Live { direction, bps });
+            }
         }
         sleep(LIVE_INTERVAL_MS).await;
     }

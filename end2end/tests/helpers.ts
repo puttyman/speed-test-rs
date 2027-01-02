@@ -38,8 +38,9 @@ export async function hydrated(page: Page) {
 export async function setup(
   page: Page,
   opts: { label?: string; name?: string; transport?: string; profile?: string } = {},
+  base = BASE,
 ) {
-  await page.goto(`${BASE}/`);
+  await page.goto(`${base}/`);
   // Let the first load finish before reloading, so the WASM download isn't aborted.
   await hydrated(page);
   await page.evaluate((o) => {
@@ -51,6 +52,32 @@ export async function setup(
   await page.reload();
   await hydrated(page);
   if (opts.label) await expect(page.locator(".label-text")).toHaveText(opts.label);
+}
+
+/** Opens the test page for a two-way run of `ms` per stage. */
+export async function setupTwoWay(
+  page: Page,
+  label: string,
+  transport = "websocket",
+  base = BASE,
+  ms = 2500,
+) {
+  await setup(page, { label, transport }, base);
+  await page.evaluate(() => {
+    localStorage.setItem("speedtest.test_length", "timed");
+    localStorage.setItem("speedtest.two_way", "1");
+  });
+  await page.goto(`${base}/?timed_ms=${ms}`);
+  await hydrated(page);
+}
+
+/** Waits until the run on the page is saved, and returns the newest run with `label`. */
+export async function fetchRun(page: Page, label: string) {
+  await expect(page.locator(".save-notice .saved")).toBeVisible({ timeout: 10_000 });
+  const res = await page.request.get(`${BASE}/api/runs?label=${encodeURIComponent(label)}&limit=5`);
+  const body = await res.json();
+  expect(body.runs.length).toBeGreaterThan(0);
+  return await (await page.request.get(`${BASE}/api/runs/${body.runs[0].id}`)).json();
 }
 
 /**
@@ -85,16 +112,18 @@ export async function savedRun(page: Page, label: string): Promise<string> {
 }
 
 /**
- * Records every hero caption the page renders from now on; returns a function that reads them.
+ * Records every text of the first element that matches `selector`, from now on; returns a
+ * function that reads them.
  * Use it for text that is only shown for a while during a run: the transfers can keep a page
  * (WebKit above all) too busy to answer Playwright's polling until the text is gone again.
  */
-export async function recordCaptions(page: Page): Promise<() => Promise<string[]>> {
-  await page.evaluate(() => {
+export async function recordTexts(page: Page, selector: string): Promise<() => Promise<string[]>> {
+  await page.evaluate((selector) => {
+    const w = window as unknown as { __texts?: Record<string, string[]> };
     const seen: string[] = [];
-    (window as unknown as { __captions: string[] }).__captions = seen;
+    (w.__texts ??= {})[selector] = seen;
     const record = () => {
-      const text = document.querySelector(".hero-caption")?.textContent ?? "";
+      const text = document.querySelector(selector)?.textContent ?? "";
       if (text !== seen[seen.length - 1]) seen.push(text);
     };
     record();
@@ -103,9 +132,17 @@ export async function recordCaptions(page: Page): Promise<() => Promise<string[]
       characterData: true,
       subtree: true,
     });
-  });
+  }, selector);
   return () =>
-    page.evaluate(() => (window as unknown as { __captions: string[] }).__captions);
+    page.evaluate(
+      (selector) => (window as unknown as { __texts: Record<string, string[]> }).__texts[selector],
+      selector,
+    );
+}
+
+/** Records every hero caption (see `recordTexts`). */
+export function recordCaptions(page: Page): Promise<() => Promise<string[]>> {
+  return recordTexts(page, ".hero-caption");
 }
 
 /** A new browser context ("device") with its own storage. */

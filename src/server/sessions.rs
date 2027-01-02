@@ -96,6 +96,8 @@ pub struct SessionSnapshot {
     pub phase: Option<Phase>,
     pub label: Option<String>,
     pub hidden: bool,
+    /// Protocol version of the page (from the last control socket's `Hello`).
+    pub protocol: u32,
     pub control_sockets: usize,
     pub data_sockets: usize,
     pub probe_sockets: usize,
@@ -133,6 +135,7 @@ struct SessionState {
     phase: Option<Phase>,
     label: Option<String>,
     hidden: bool,
+    protocol: u32,
     /// Attached sockets by connection ID.
     sockets: HashMap<u64, Role>,
     /// Outbound queues of the attached control sockets.
@@ -154,6 +157,7 @@ impl SessionState {
             phase: None,
             label: None,
             hidden: false,
+            protocol: 1,
             sockets: HashMap::new(),
             control: HashMap::new(),
             active_transfers: 0,
@@ -286,6 +290,7 @@ impl Session {
             phase: st.phase,
             label: st.label.clone(),
             hidden: st.hidden,
+            protocol: st.protocol,
             control_sockets: st.sockets_with(Role::Control),
             data_sockets: st.sockets_with(Role::Data),
             probe_sockets: st.sockets_with(Role::Probe),
@@ -645,6 +650,13 @@ impl SessionRegistry {
             st.label = label;
             drop(st);
             self.inner.changed();
+        }
+    }
+
+    /// Stores the protocol version of the page behind a control socket.
+    pub fn set_protocol(&self, session: Uuid, version: u32) {
+        if let Some(s) = self.get(session) {
+            lock(&s.state).protocol = version;
         }
     }
 

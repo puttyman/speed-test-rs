@@ -103,6 +103,7 @@ impl Server {
                 role,
                 device,
                 auth: auth.map(str::to_owned),
+                protocol_version: Some(PROTOCOL_VERSION),
             },
         )
         .await;
@@ -355,6 +356,23 @@ async fn download_exact_bytes_then_done() {
 }
 
 #[tokio::test]
+async fn downloads_can_be_ordered_ahead() {
+    let server = Server::start(Opts::default()).await;
+    let mut ws = server.open(Role::Data, Uuid::new_v4()).await;
+    let bytes = 3_000_000;
+    for id in [1, 2, 3] {
+        send(&mut ws, &ClientMsg::Download { id, bytes }).await;
+    }
+    for id in [1, 2, 3] {
+        let (total, _) =
+            tokio::time::timeout(Duration::from_secs(5), read_download(&mut ws, id, None))
+                .await
+                .unwrap_or_else(|_| panic!("download {id} never came"));
+        assert_eq!(total, bytes, "download {id}");
+    }
+}
+
+#[tokio::test]
 async fn upload_exact_bytes() {
     let server = Server::start(Opts::default()).await;
     let session = Uuid::new_v4();
@@ -375,6 +393,66 @@ async fn upload_exact_bytes() {
     }
     let snap = snapshot_of(&server, session).unwrap();
     assert_eq!(snap.bytes_received, 3_100_001);
+}
+
+/// Eight streams in each direction (the two-way stage), and no more.
+#[tokio::test]
+async fn sixteen_data_connections_per_device() {
+    let server = Server::start(Opts::default()).await;
+    let session = Uuid::new_v4();
+    let mut open = Vec::new();
+    for _ in 0..16 {
+        open.push(server.open(Role::Data, session).await);
+    }
+    let (_ws, reply) = server.hello_as("/ws/data", session, Role::Data, None).await;
+    assert!(
+        matches!(
+            reply,
+            ServerMsg::Error {
+                code: ErrorCode::LimitExceeded,
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+}
+
+#[tokio::test]
+async fn one_device_downloads_and_uploads_at_once() {
+    const BYTES: usize = 32 * 1024 * 1024;
+    let server = Server::start(Opts::default()).await;
+    let session = Uuid::new_v4();
+    let mut down = server.open(Role::Data, session).await;
+    let mut up = server.open(Role::Data, session).await;
+    let download = async {
+        let start = Instant::now();
+        send(
+            &mut down,
+            &ClientMsg::Download {
+                id: 1,
+                bytes: BYTES as u64,
+            },
+        )
+        .await;
+        // A slow reader, so the download outlasts the upload.
+        let (got, _) = read_download(&mut down, 1, Some(Duration::from_millis(5))).await;
+        assert_eq!(got, BYTES as u64);
+        (start, Instant::now())
+    };
+    let upload = async {
+        let start = Instant::now();
+        let done = upload(&mut up, 2, BYTES).await;
+        assert!(
+            matches!(done, ServerMsg::UploadDone { id: 2, bytes, .. } if bytes == BYTES as u64),
+            "{done:?}"
+        );
+        (start, Instant::now())
+    };
+    let (d, u) = tokio::join!(download, upload);
+    assert!(
+        u.0 < d.1 && d.0 < u.1 && u.1 < d.1,
+        "the upload ran while the download did"
+    );
 }
 
 #[tokio::test]
@@ -464,6 +542,8 @@ async fn abort_stops_a_download() {
             },
         )
         .await;
+        // One ordered ahead goes too.
+        send(&mut ws, &ClientMsg::Download { id: 9, bytes: 5 }).await;
         // Read a little, then abort.
         let mut got = 0u64;
         while got < 1_000_000 {
@@ -593,9 +673,23 @@ async fn control_messages() {
     send(&mut ws, &ClientMsg::RtcOffer { sdp: "v=0".into() }).await;
     let msg = expect_error(&mut ws, ErrorCode::NotFound).await;
     assert_eq!(msg, "packet loss test unavailable");
-    send(&mut ws, &ClientMsg::GroupCreate { direction_ms: None }).await;
+    send(
+        &mut ws,
+        &ClientMsg::GroupCreate {
+            direction_ms: None,
+            two_way: None,
+        },
+    )
+    .await;
     assert!(matches!(recv(&mut ws).await, ServerMsg::GroupUpdate { .. }));
-    send(&mut ws, &ClientMsg::GroupStart { direction_ms: None }).await;
+    send(
+        &mut ws,
+        &ClientMsg::GroupStart {
+            direction_ms: None,
+            two_way: None,
+        },
+    )
+    .await;
     expect_error(&mut ws, ErrorCode::Conflict).await;
     send(&mut ws, &ClientMsg::Ping { seq: 1 }).await;
     expect_error(&mut ws, ErrorCode::BadRequest).await;

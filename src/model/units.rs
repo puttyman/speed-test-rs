@@ -1,4 +1,4 @@
-//! Display units and number formatting (SPEC §7.6).
+//! Display units, number formatting (SPEC §7.6) and lists of names.
 //!
 //! Results are always stored in bits per second; these helpers only change
 //! how values are shown. Formatters return the value and its unit separately
@@ -70,7 +70,7 @@ fn fmt_adaptive(v: f64, decimals: impl Fn(f64) -> usize) -> String {
 }
 
 /// About three significant digits: 0.98, 9.84, 98.4, 984.
-fn sig3(v: f64) -> String {
+pub(crate) fn sig3(v: f64) -> String {
     fmt_adaptive(v, |x| {
         if x >= 100.0 {
             0
@@ -130,12 +130,30 @@ pub fn format_percent(ratio: f64) -> (String, &'static str) {
     (s, "%")
 }
 
+/// `"A"`, `"A and B"`, `"A, B and C"`.
+pub fn join_names<S: AsRef<str>>(names: &[S]) -> String {
+    let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn rate(bps: f64, unit: Unit) -> (String, &'static str) {
         format_rate(bps, unit)
+    }
+
+    #[test]
+    fn names() {
+        assert_eq!(join_names::<&str>(&[]), "");
+        assert_eq!(join_names(&["A"]), "A");
+        assert_eq!(join_names(&["A", "B"]), "A and B");
+        assert_eq!(join_names(&["A", "B", "C"]), "A, B and C");
     }
 
     #[test]

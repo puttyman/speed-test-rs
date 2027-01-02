@@ -61,7 +61,7 @@ contrib/           systemd unit, launchd agent, Windows notes
 | `mod.rs` | `engine::start(options, callback)` → `EngineHandle`; the event stream (`PhaseStarted`, `Bandwidth`, `Live`, `Finished`, …) |
 | `runner` | Walks a `Profile` with `RampState`, collects measurements, builds the `RunResult` |
 | `socket` | Async wrapper around `web_sys::WebSocket` (zero-copy byte counting) |
-| `ws_transport` | Ping/pong latency, downloads timed by the client, uploads timed by the server, parallel streams |
+| `ws_transport` | Ping/pong latency, downloads timed by the client, uploads timed by the server, parallel streams, separate sockets for each direction in the two-way stage |
 | `http_transport` | Cloudflare-style `__down`/`__up` timed with `PerformanceResourceTiming` |
 | `loaded_latency` | Probes and the live meter that run alongside a transfer |
 | `rtc` | WebRTC packet-loss probe: unordered, no-retransmit data channel, LAN host candidates only |
@@ -99,6 +99,10 @@ group…) decides what the hero, the stage and the controls show. The other page
 | `pages/run.rs` | `/runs/{id}` | A read-only, shareable result page |
 | `pages/api.rs` | – | The JSON client for the REST API |
 
+The two-way speed test has one file for its texts and controls, `components/two_way.rs` (the
+switch, the result card, and what the graphs show about the stage); `charts/sections.rs` draws
+the named and shaded parts of the two throughput graphs.
+
 Notable components: `presence` (the page-wide presence context: one `/ws/control` client per
 page, provided by `App`), `stage` (who is in the current test; `motion/stream` draws the lines
 between them), `devices_panel`, `lobby` and `group_view` (the Devices row, and the "Test
@@ -130,6 +134,10 @@ anything themselves, so the animation stays off the measurement path.
      numbered messages over UDP; the server echoes each one and the client counts what
      comes back.
    - In HTTP mode, `GET /api/__down` and `POST /api/__up` replace the data socket.
+   - *Two-way*, if it is switched on: `prepare_two_way` opens the missing data sockets, then a
+     download loop and an upload loop run at the same time, next to one latency probe. Their
+     samples go into `TwoWayMeasurements`, apart from all others. The stage never returns an
+     error: if it fails, the run still finishes (§5.3).
 4. **Live view.** The server counts every byte on the session's sockets (`sessions`), so the
    Devices panel on other browsers shows this device's speed from server-side counters.
 5. **Finish.** The engine reduces the points into a `Summary` (`model::result`) and AIM
@@ -148,7 +156,8 @@ anything themselves, so the animation stays off the measurement path.
   `GroupJoin` → the host's `GroupStart` sends every member
   `GroupStart{starts_in_ms: 3000, plan: concurrent}`. Until the test runs, the end of an
   invite (started, cancelled, expired) also goes to every control socket. All members run the time-based
-  `concurrent` profile (3 s latency, 10 s download, 2 s pause, 10 s upload). The server
+  `concurrent` profile (3 s latency, 10 s download, 2 s pause, 10 s upload, and with the host's
+  two-way switch another pause and 10 s of both). The server
   measures each member from its own byte counters over aligned windows, waits briefly for the
   members' posted runs (for loaded latency), computes the aggregate, shares, Jain's fairness
   and the server-bottleneck flag, sends `GroupResult` and stores the group.
@@ -161,7 +170,8 @@ anything themselves, so the animation stays off the measurement path.
 SQLite through sqlx with the bundled library, in WAL mode with foreign keys on. Migrations in
 `migrations/` are embedded with `sqlx::migrate!` and run at startup. `runs` holds the
 denormalized summary columns (fast history and compare queries) and the full `RunResult` in
-`detail_json`; `groups` holds group results. Queries are checked at runtime, so building needs
+`detail_json`; `groups` holds group results. The two-way values are only in `detail_json`, and
+the queries read them from there, so 0.3.x can still open the database (§8). Queries are checked at runtime, so building needs
 no database. Retention, when set, prunes old runs daily. With `--no-history` there is no
 database: the history endpoints answer 404, and `POST /api/runs` validates the run and
 answers 202 without storing it, so clients can always post.

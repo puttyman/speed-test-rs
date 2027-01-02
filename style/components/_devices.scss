@@ -284,6 +284,23 @@
 	margin-top: var(--space-4);
 }
 
+.two-way-control {
+	display: grid;
+	gap: var(--space-1);
+	min-width: 0;
+}
+
+.switch:has(input:disabled) {
+	opacity: 0.55;
+	cursor: not-allowed;
+}
+
+.two-way-note {
+	color: var(--color-text-muted);
+	font-size: var(--text-xs);
+	text-wrap: balance;
+}
+
 // Countdown ----------------------------------------------------------------------------
 
 .countdown-digit {
@@ -340,6 +357,10 @@
 	}
 }
 
+.group-length + .two-way-control {
+	margin-top: var(--space-2);
+}
+
 .group-length-label {
 	color: var(--color-text);
 	font-size: var(--text-sm);
@@ -357,6 +378,10 @@
 	display: block;
 	overflow: hidden;
 	text-overflow: ellipsis;
+}
+
+.toast-sub.is-long {
+	white-space: normal;
 }
 
 .toast-sub {

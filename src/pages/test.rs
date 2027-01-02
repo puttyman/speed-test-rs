@@ -10,19 +10,19 @@ use leptos_router::hooks::use_query_map;
 use uuid::Uuid;
 
 use crate::components::MetricKind;
-use crate::components::charts::{LiveArea, LivePoint, PayloadTick};
+use crate::components::charts::{LiveArea, LivePoint, PayloadTick, TwoWayOverlay};
 use crate::components::devices_panel::DevicesPanel;
-use crate::components::group_view::{GroupResultView, plan_progress, use_group_total};
+use crate::components::group_view::{GroupResultView, pause_title, plan_progress, use_group_total};
 use crate::components::hero::HeroTop;
 use crate::components::icons;
 use crate::components::label_picker::{LabelPicker, clean_label};
 use crate::components::length_slider::{format_length, time_left};
 use crate::components::lobby::{
-    GroupActions, InviteActions, LobbyActions, LobbyLength, invite_caption, lobby_length,
+    GroupActions, InviteActions, LobbyActions, LobbyOptions, invite_caption, lobby_length,
     lobby_text,
 };
 use crate::components::motion::FlowMode;
-use crate::components::phase_timeline::{PHASES, PhaseCell, timeline};
+use crate::components::phase_timeline::{PhaseCell, TwoWayCell, phase_label, timeline};
 use crate::components::presence::{
     GroupStage, PresenceCtx, countdown_digit, peer_rate, use_presence,
 };
@@ -33,6 +33,7 @@ use crate::components::result_view::{
 };
 use crate::components::server_card::ServerCard;
 use crate::components::stage::{self, Stage};
+use crate::components::two_way::{TwoWayCard, TwoWaySwitch, overlay, switch_note};
 use crate::components::verdict;
 use crate::model::device::default_label;
 use crate::model::history::LabelSummary;
@@ -40,7 +41,7 @@ use crate::model::profile::{PhaseStatus, Profile, Step};
 use crate::model::protocol::{GroupState, Phase};
 use crate::model::result::{Concurrency, PacketLossCounts, RunResult};
 use crate::model::scores::Scores;
-use crate::model::units::{format_ms, format_rate};
+use crate::model::units::{format_ms, format_rate, join_names};
 use crate::pages::api::{self, ServerInfo};
 use crate::ui_state::{keys, storage_get, storage_set, use_ui_state};
 
@@ -92,6 +93,7 @@ pub fn step_label(step: &Step) -> String {
         Step::TimedDownload { duration_ms } => format!("Download · {}", secs(duration_ms)),
         Step::TimedUpload { duration_ms } => format!("Upload · {}", secs(duration_ms)),
         Step::Pause { duration_ms } => format!("Pause · {}", secs(duration_ms)),
+        Step::TimedTwoWay { duration_ms } => format!("Two-way · {}", secs(duration_ms)),
     }
 }
 
@@ -138,10 +140,41 @@ pub fn loss_reason(profile: &str, steps: &[Step]) -> String {
 }
 
 fn phase_name(phase: Phase) -> &'static str {
-    PHASES
+    phase_label(phase).unwrap_or("Test")
+}
+
+/// The status of every step of a finished run, in the order of `steps`. Steps the ramp passed
+/// over get no events, and the two-way stage isn't in the stored `phases`. `None` when the
+/// result belongs to other steps.
+fn final_statuses(steps: &[Step], result: &RunResult) -> Option<Vec<Option<PhaseStatus>>> {
+    let mut phases = result.phases.iter();
+    let statuses = steps
         .iter()
-        .find(|(p, _)| *p == phase)
-        .map_or("Test", |(_, n)| n)
+        .map(|s| match s {
+            Step::TimedTwoWay { .. } => {
+                Some(result.two_way.map_or(PhaseStatus::Skipped, |t| t.status))
+            }
+            _ => phases.next().map(|p| p.status),
+        })
+        .collect::<Vec<_>>();
+    (phases.next().is_none() && statuses.iter().all(Option::is_some)).then_some(statuses)
+}
+
+/// What screen readers hear about a finished two-way stage.
+fn two_way_done(down: Option<f64>, up: Option<f64>, unit: crate::model::units::Unit) -> String {
+    if down.is_none() && up.is_none() {
+        return "Two-way unavailable".into();
+    }
+    let rate = |v: Option<f64>| {
+        v.map_or_else(
+            || "unavailable".to_string(),
+            |v| {
+                let (s, u) = format_rate(v, unit);
+                format!("{s} {u}")
+            },
+        )
+    };
+    format!("Two-way done: download {}, upload {}", rate(down), rate(up))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -181,6 +214,13 @@ struct TestController {
     clock: RwSignal<f64>,
     phase: RwSignal<Phase>,
     live_bps: RwSignal<Option<f64>>,
+    /// Live download and upload during the two-way stage.
+    two_way_live: RwSignal<(Option<f64>, Option<f64>)>,
+    two_way_down: RwSignal<Option<f64>>,
+    two_way_up: RwSignal<Option<f64>>,
+    two_way_latency: RwSignal<Option<f64>>,
+    /// When the finished two-way stage ran (ms since the run started, on this page's clock).
+    two_way_window: RwSignal<Option<(f64, f64)>>,
     download: RwSignal<Option<f64>>,
     upload: RwSignal<Option<f64>>,
     latency: RwSignal<Option<f64>>,
@@ -243,6 +283,11 @@ impl TestController {
             clock: RwSignal::new(0.0),
             phase: RwSignal::new(Phase::Idle),
             live_bps: RwSignal::new(None),
+            two_way_live: RwSignal::new((None, None)),
+            two_way_down: RwSignal::new(None),
+            two_way_up: RwSignal::new(None),
+            two_way_latency: RwSignal::new(None),
+            two_way_window: RwSignal::new(None),
             download: RwSignal::new(None),
             upload: RwSignal::new(None),
             latency: RwSignal::new(None),
@@ -288,6 +333,9 @@ impl TestController {
         self.phase.set(Phase::Idle);
         for s in [
             self.live_bps,
+            self.two_way_down,
+            self.two_way_up,
+            self.two_way_latency,
             self.download,
             self.upload,
             self.latency,
@@ -306,6 +354,8 @@ impl TestController {
         ] {
             v.set(Vec::new());
         }
+        self.two_way_live.set((None, None));
+        self.two_way_window.set(None);
         self.loss_counts.set(None);
         self.live_points.set(Vec::new());
         self.payload_ticks.set(Vec::new());
@@ -344,7 +394,7 @@ impl TestController {
         if names.is_empty() {
             return "another device".into();
         }
-        verdict::join_names(&names)
+        join_names(&names)
     }
 
     /// Fetches the medians of this device's earlier runs.
@@ -528,7 +578,14 @@ impl TestController {
                 samples.update(|s| s.push(point.bps));
             }
             EngineEvent::Live { direction, bps } => {
-                this.live_bps.set(Some(bps));
+                if this.phase.get_untracked() == Phase::TwoWay {
+                    this.two_way_live.update(|(down, up)| match direction {
+                        Direction::Download => *down = Some(bps),
+                        Direction::Upload => *up = Some(bps),
+                    });
+                } else {
+                    this.live_bps.set(Some(bps));
+                }
                 this.live_points.update(|p| {
                     p.push(LivePoint {
                         t_ms: elapsed(),
@@ -541,6 +598,17 @@ impl TestController {
                 Direction::Download => this.down_loaded.update(|v| v.push(ms)),
                 Direction::Upload => this.up_loaded.update(|v| v.push(ms)),
             },
+            EngineEvent::TwoWay {
+                download_bps,
+                upload_bps,
+                latency_ms,
+            } => {
+                this.two_way_down.set(download_bps);
+                this.two_way_up.set(upload_bps);
+                this.two_way_latency.set(latency_ms);
+                this.two_way_window
+                    .set(Some((this.step_started.get_untracked(), elapsed())));
+            }
             EngineEvent::PacketLoss(counts) => {
                 this.loss_counts.set(Some(counts));
                 this.packet_loss.set(counts.ratio());
@@ -605,8 +673,18 @@ impl TestController {
             Phase::Download => format!("Download done: {}", rate(self.download.get_untracked())),
             Phase::Upload => format!("Upload done: {}", rate(self.upload.get_untracked())),
             Phase::PacketLoss => "Packet loss done".into(),
+            Phase::TwoWay => self.two_way_text(),
             _ => String::new(),
         }
+    }
+
+    #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+    fn two_way_text(&self) -> String {
+        two_way_done(
+            self.two_way_down.get_untracked(),
+            self.two_way_up.get_untracked(),
+            self.ui.units.get_untracked(),
+        )
     }
 
     /// Shows the final result and saves it (SPEC §7.7).
@@ -618,16 +696,17 @@ impl TestController {
         self.latency.set(s.latency_ms);
         self.jitter.set(s.jitter_ms);
         self.packet_loss.set(s.packet_loss_ratio);
+        self.two_way_down.set(s.two_way_download_bps);
+        self.two_way_up.set(s.two_way_upload_bps);
+        self.two_way_latency.set(s.two_way_latency_ms);
         self.loss_counts.set(result.points.packet_loss);
         self.scores.set(Some(result.scores));
         self.live_bps.set(None);
         self.current.set(None);
         self.phase.set(Phase::Idle);
         self.duration_ms.set(Some(result.duration_ms));
-        // Steps the ramp passed over get no events: take the final statuses.
-        if result.phases.len() == self.steps.with_untracked(Vec::len) {
-            self.statuses
-                .set(result.phases.iter().map(|p| Some(p.status)).collect());
+        if let Some(statuses) = self.steps.with_untracked(|s| final_statuses(s, &result)) {
+            self.statuses.set(statuses);
         }
         result.label = clean_label(&self.label.get_untracked());
         self.saved_label
@@ -637,8 +716,14 @@ impl TestController {
         let unit = self.ui.units.get_untracked();
         let (d, du) = format_rate(s.download_bps.unwrap_or(f64::NAN), unit);
         let (u, uu) = format_rate(s.upload_bps.unwrap_or(f64::NAN), unit);
+        // The two-way stage is the last one: its own announcement comes in the same moment,
+        // so it would never be read.
+        let two_way = match result.two_way {
+            Some(_) => format!("{}. ", self.two_way_text()),
+            None => String::new(),
+        };
         self.announce.set(format!(
-            "Test finished. Download {d} {du}, upload {u} {uu}."
+            "{two_way}Test finished. Download {d} {du}, upload {u} {uu}."
         ));
 
         // "Shared network": the server's overlap record of the saved run
@@ -902,7 +987,9 @@ pub fn TestPage() -> impl IntoView {
         let (_, cur, p) = plan_progress(&steps, elapsed);
         let step = steps.get(cur?)?;
         // Only the transfers get a countdown.
-        step.direction()?;
+        if !step.is_transfer() {
+            return None;
+        }
         let d = f64::from(step.duration_ms()?);
         Some((d * (1.0 - p), 1.0 - p))
     });
@@ -948,6 +1035,10 @@ pub fn TestPage() -> impl IntoView {
             _ => None,
         }
     });
+    let hero_pair = Signal::derive(move || {
+        (view.get() == View::Running && test.phase.get() == Phase::TwoWay)
+            .then(|| test.two_way_live.get())
+    });
     // The group's title and caption in the lobby.
     let lobby = Memo::new(move |_| {
         let host = presence.is_host();
@@ -990,8 +1081,13 @@ pub fn TestPage() -> impl IntoView {
             _ => match group_phase.get() {
                 Phase::Download => "Total download",
                 Phase::Upload => "Total upload",
+                Phase::TwoWay => "Total, both ways",
                 Phase::Latency => "Latency, together",
-                Phase::Pause => "Switching to upload",
+                Phase::Pause => presence.group_plan.with(|steps| {
+                    let elapsed = presence.clock.get() - presence.group_starts_at.get();
+                    let current = plan_progress(steps, elapsed).1.unwrap_or(0);
+                    pause_title(steps.iter().skip(current + 1).find(|s| s.is_transfer()))
+                }),
                 _ => "Testing together",
             }
             .to_string(),
@@ -1090,8 +1186,19 @@ pub fn TestPage() -> impl IntoView {
                             .unwrap_or_default()
                     }),
                     v => {
-                        let live = (v == View::Running)
-                            .then(|| (test.phase.get(), test.live_bps.get().unwrap_or(0.0)));
+                        let live = (v == View::Running).then(|| {
+                            let phase = test.phase.get();
+                            let one = test.live_bps.get().unwrap_or(0.0);
+                            let (down, up) = match phase {
+                                Phase::TwoWay => {
+                                    let (down, up) = test.two_way_live.get();
+                                    (down.unwrap_or(0.0), up.unwrap_or(0.0))
+                                }
+                                Phase::Upload => (0.0, one),
+                                _ => (one, 0.0),
+                            };
+                            (phase, down, up)
+                        });
                         ui.device_name
                             .with(|name| stage::solo_lanes(peers, order, name, live))
                     }
@@ -1161,6 +1268,20 @@ pub fn TestPage() -> impl IntoView {
             .with(|s| loss_reason(&test.profile_name.get(), s))
     });
     let has_result = Memo::new(move |_| test.result.with(Option::is_some));
+    let has_two_way = Memo::new(move |_| {
+        test.steps
+            .with(|s| s.iter().any(|s| s.phase() == Phase::TwoWay))
+    });
+    // This graph runs on the page's clock, which starts a little before the run's.
+    let two_way_overlay = Signal::derive(move || {
+        let (start_ms, end_ms) = test.two_way_window.get()?;
+        let overlay = test.result.with(|r| r.as_ref().and_then(overlay))?;
+        Some(TwoWayOverlay {
+            start_ms,
+            end_ms,
+            ..overlay
+        })
+    });
     let show_chart =
         Memo::new(move |_| view.get() == View::Done && test.live_points.with(|p| !p.is_empty()));
 
@@ -1176,6 +1297,7 @@ pub fn TestPage() -> impl IntoView {
                     headline=headline
                     value=hero_value
                     kind=hero_kind
+                    pair=hero_pair
                     countdown=countdown
                     caption=hero_caption
                     ring=ring
@@ -1207,12 +1329,17 @@ pub fn TestPage() -> impl IntoView {
                             points=test.live_points
                             ticks=test.payload_ticks
                             empty_text=Signal::stored(String::new())
+                            two_way=two_way_overlay
                         />
                     </div>
                 </Show>
 
                 <Show when=move || solo.get()>
-                    <ol class="phase-strip" aria-label="Test phases and results">
+                    <ol
+                        class="phase-strip"
+                        class:has-two-way=move || has_two_way.get()
+                        aria-label="Test phases and results"
+                    >
                         <PhaseCell
                             steps=phase_steps
                             phase=Phase::Latency
@@ -1254,6 +1381,16 @@ pub fn TestPage() -> impl IntoView {
                             running=running
                             finished=has_result
                         />
+                        <Show when=move || has_two_way.get()>
+                            <TwoWayCell
+                                steps=phase_steps
+                                down=test.two_way_down
+                                up=test.two_way_up
+                                latency=test.two_way_latency
+                                running=running
+                                finished=has_result
+                            />
+                        </Show>
                     </ol>
                 </Show>
             </section>
@@ -1279,6 +1416,7 @@ pub fn TestPage() -> impl IntoView {
                         })
                 }
             >
+                <TwoWayCard result=test.result/>
                 <Show when=move || has_result.get()>
                     <QualityCard
                         scores=test.scores
@@ -1318,6 +1456,7 @@ pub fn TestPage() -> impl IntoView {
 /// Start, Stop, Test again; with others testing, "Start when free".
 #[component]
 fn SoloActions(test: TestController, view: Memo<View>) -> impl IntoView {
+    let ui = test.ui;
     let in_group = Memo::new(move |_| test.presence.group.with(Option::is_some));
     let running = Memo::new(move |_| view.get() == View::Running);
     view! {
@@ -1341,6 +1480,14 @@ fn SoloActions(test: TestController, view: Memo<View>) -> impl IntoView {
                 <TestAnyway test=test/>
             </Show>
         </div>
+        <Show when=move || !running.get()>
+            <TwoWaySwitch
+                id="two-way-main"
+                checked=ui.two_way
+                on_change=Callback::new(move |on| ui.two_way.set(on))
+                note=Signal::derive(move || switch_note(ui.test_profile().two_way_ms()))
+            />
+        </Show>
     }
 }
 
@@ -1397,7 +1544,7 @@ fn HeroNotes(test: TestController, view: Memo<View>) -> impl IntoView {
     view! {
         {move || sharing.get().map(|t| view! { <p class="hero-note">{t}</p> })}
         <Show when=move || view.get() == View::Lobby>
-            <LobbyLength/>
+            <LobbyOptions/>
         </Show>
         <Show when=move || view.get() == View::Done>
             {move || test.shared.get().map(|d| view! { <SharedBadge detail=d long=true/> })}
@@ -1570,6 +1717,12 @@ mod tests {
             "Pause · 2.5 s"
         );
         assert_eq!(
+            step_label(&Step::TimedTwoWay {
+                duration_ms: 10_000
+            }),
+            "Two-way · 10 s"
+        );
+        assert_eq!(
             step_label(&Step::TimedDownload {
                 duration_ms: 120_000
             }),
@@ -1607,5 +1760,62 @@ mod tests {
         assert_eq!(step_units(&Step::Latency { num_packets: 20 }), 20);
         assert_eq!(step_units(&Step::download(1, 6)), 6);
         assert_eq!(step_units(&Step::default_packet_loss()), 0);
+    }
+
+    #[test]
+    fn the_final_statuses_include_the_two_way_stage() {
+        use crate::model::result::{PhaseRecord, TwoWayRecord};
+        let plain = Profile::quick();
+        let mut result = crate::components::two_way::tests::run();
+        result.phases = plain
+            .steps
+            .iter()
+            .map(|s| PhaseRecord {
+                kind: s.phase(),
+                bytes: s.bytes(),
+                count: s.count(),
+                status: PhaseStatus::Done,
+                duration_ms: None,
+            })
+            .collect();
+        let n = plain.steps.len();
+        result.two_way = None;
+        assert_eq!(
+            final_statuses(&plain.steps, &result),
+            Some(vec![Some(PhaseStatus::Done); n])
+        );
+        // The stage isn't in the stored `phases`, but it is one of the steps.
+        let steps = plain.with_two_way().steps;
+        result.two_way = Some(TwoWayRecord {
+            status: PhaseStatus::Failed,
+            start_ms: 5000,
+            end_ms: 5100,
+        });
+        let statuses = final_statuses(&steps, &result).unwrap();
+        assert_eq!(statuses.len(), steps.len());
+        assert_eq!(statuses[n - 1], Some(PhaseStatus::Done));
+        assert_eq!(statuses[n], Some(PhaseStatus::Failed));
+        // A stage the run never reached was skipped.
+        result.two_way = None;
+        assert_eq!(
+            final_statuses(&steps, &result).unwrap()[n],
+            Some(PhaseStatus::Skipped)
+        );
+        // Another run's steps: keep what is there.
+        assert_eq!(final_statuses(&steps[1..], &result), None);
+    }
+
+    #[test]
+    fn the_two_way_announcement() {
+        use crate::model::units::Unit;
+        assert_eq!(
+            two_way_done(Some(340e6), Some(210e6), Unit::Mbps),
+            "Two-way done: download 340 Mbps, upload 210 Mbps"
+        );
+        assert_eq!(
+            two_way_done(Some(340e6), None, Unit::Mbps),
+            "Two-way done: download 340 Mbps, upload unavailable"
+        );
+        assert_eq!(two_way_done(None, None, Unit::Mbps), "Two-way unavailable");
     }
 }

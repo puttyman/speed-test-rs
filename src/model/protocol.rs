@@ -10,9 +10,12 @@ use uuid::Uuid;
 use super::profile::Profile;
 use super::result::GroupResult;
 
-/// Version of this wire protocol, advertised in [`ServerMsg::Welcome`].
-/// Bump on any incompatible change.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Version of this wire protocol, advertised in [`ServerMsg::Welcome`] and, since version 2,
+/// in [`ClientMsg::Hello`]. Bump on any incompatible change.
+///
+/// - 1: up to 0.3.x; a `Hello` without a version.
+/// - 2: 0.4.0, group plans may end with [`Step::TimedTwoWay`](super::profile::Step::TimedTwoWay).
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Which of a session's sockets a connection is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -62,6 +65,9 @@ pub enum Phase {
     PacketLoss,
     /// A deliberate gap between phases (group `concurrent` profile).
     Pause,
+    /// Download and upload at the same time (the optional last stage, SPEC §5.3). Never in
+    /// the stored `phases`: versions before 0.4.0 can't read it.
+    TwoWay,
 }
 
 /// What a peer is doing right now.
@@ -170,6 +176,9 @@ pub enum ClientMsg {
         device: Option<DeviceInfo>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auth: Option<String>,
+        /// The page's [`PROTOCOL_VERSION`]; missing means 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol_version: Option<u32>,
     },
     /// Presence update: current phase (`None` = idle) and label.
     Status {
@@ -188,6 +197,9 @@ pub enum ClientMsg {
     GroupCreate {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         direction_ms: Option<u32>,
+        /// End with a two-way stage (download and upload at once). Missing means off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        two_way: Option<bool>,
     },
     GroupJoin {
         group: Uuid,
@@ -198,6 +210,9 @@ pub enum ClientMsg {
     GroupStart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         direction_ms: Option<u32>,
+        /// Replaces the choice made at `GroupCreate`; missing keeps it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        two_way: Option<bool>,
     },
     /// Latency probe (probe socket).
     Ping {
@@ -279,6 +294,9 @@ pub enum ServerMsg {
         /// Download (and upload) time of the group's plan, in ms.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         direction_ms: Option<u32>,
+        /// `true` when the plan ends with a two-way stage, else left out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        two_way: Option<bool>,
     },
     GroupUpdate {
         group: Uuid,
@@ -289,6 +307,9 @@ pub enum ServerMsg {
         /// Download (and upload) time of the group's plan, in ms.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         direction_ms: Option<u32>,
+        /// `true` when the plan ends with a two-way stage, else left out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        two_way: Option<bool>,
     },
     /// Start `plan` in `starts_in_ms`.
     GroupStart {
@@ -379,12 +400,14 @@ mod tests {
                     device_kind: DeviceKind::Laptop,
                 }),
                 auth: Some("secret".into()),
+                protocol_version: Some(PROTOCOL_VERSION),
             },
             ClientMsg::Hello {
                 session: uuid(1),
                 role: Role::Probe,
                 device: None,
                 auth: None,
+                protocol_version: None,
             },
             ClientMsg::Status {
                 phase: Some(Phase::Upload),
@@ -395,15 +418,23 @@ mod tests {
                 label: None,
             },
             ClientMsg::SetHidden { hidden: true },
-            ClientMsg::GroupCreate { direction_ms: None },
+            ClientMsg::GroupCreate {
+                direction_ms: None,
+                two_way: None,
+            },
             ClientMsg::GroupCreate {
                 direction_ms: Some(60_000),
+                two_way: None,
             },
             ClientMsg::GroupJoin { group: uuid(9) },
             ClientMsg::GroupLeave,
-            ClientMsg::GroupStart { direction_ms: None },
+            ClientMsg::GroupStart {
+                direction_ms: None,
+                two_way: None,
+            },
             ClientMsg::GroupStart {
                 direction_ms: Some(3000),
+                two_way: None,
             },
             ClientMsg::Ping { seq: 1 },
             ClientMsg::Download {
@@ -442,6 +473,9 @@ mod tests {
                 series: vec![],
                 download_peak_bps: Some(3.2e8),
                 upload_peak_bps: None,
+                two_way_download_bps: None,
+                two_way_upload_bps: None,
+                two_way_latency_ms: None,
             }],
             None,
         );
@@ -484,6 +518,7 @@ mod tests {
                 group: uuid(9),
                 host: "Office Mac".into(),
                 direction_ms: Some(60_000),
+                two_way: Some(true),
             },
             ServerMsg::GroupUpdate {
                 group: uuid(9),
@@ -491,6 +526,7 @@ mod tests {
                 members: vec![peer()],
                 state: GroupState::Forming,
                 direction_ms: Some(60_000),
+                two_way: None,
             },
             ServerMsg::GroupStart {
                 group: uuid(9),
@@ -536,21 +572,38 @@ mod tests {
             r#"{"t":"download","id":2,"bytes":100000}"#
         );
         assert_eq!(
-            ClientMsg::GroupCreate { direction_ms: None }.to_json(),
+            ClientMsg::GroupCreate {
+                direction_ms: None,
+                two_way: None
+            }
+            .to_json(),
             r#"{"t":"group_create"}"#
         );
         assert_eq!(
             ClientMsg::GroupStart {
-                direction_ms: Some(30_000)
+                direction_ms: Some(30_000),
+                two_way: None,
             }
             .to_json(),
             r#"{"t":"group_start","direction_ms":30000}"#
         );
         // Messages of older clients and servers, without the length.
         let old_create: ClientMsg = serde_json::from_str(r#"{"t":"group_create"}"#).unwrap();
-        assert_eq!(old_create, ClientMsg::GroupCreate { direction_ms: None });
+        assert_eq!(
+            old_create,
+            ClientMsg::GroupCreate {
+                direction_ms: None,
+                two_way: None
+            }
+        );
         let old_start: ClientMsg = serde_json::from_str(r#"{"t":"group_start"}"#).unwrap();
-        assert_eq!(old_start, ClientMsg::GroupStart { direction_ms: None });
+        assert_eq!(
+            old_start,
+            ClientMsg::GroupStart {
+                direction_ms: None,
+                two_way: None
+            }
+        );
         let invite: ServerMsg = serde_json::from_str(
             r#"{"t":"group_invite","group":"00000000-0000-0000-0000-000000000009","host":"Mac"}"#,
         )
@@ -560,7 +613,8 @@ mod tests {
             ServerMsg::GroupInvite {
                 group: uuid(9),
                 host: "Mac".into(),
-                direction_ms: None
+                direction_ms: None,
+                two_way: None,
             }
         );
         assert_eq!(ClientMsg::Abort.to_json(), r#"{"t":"abort"}"#);
@@ -569,7 +623,8 @@ mod tests {
                 session: uuid(1),
                 role: Role::Data,
                 device: None,
-                auth: None
+                auth: None,
+                protocol_version: None,
             }
             .to_json(),
             r#"{"t":"hello","session":"00000000-0000-0000-0000-000000000001","role":"data"}"#
@@ -603,11 +658,11 @@ mod tests {
             ServerMsg::Welcome {
                 server_version: "0.1.0".into(),
                 server_name: "nas".into(),
-                protocol_version: 1,
+                protocol_version: 2,
                 limits: Limits::default(),
             }
             .to_json(),
-            r#"{"t":"welcome","server_version":"0.1.0","server_name":"nas","protocol_version":1,"limits":{"max_bytes_per_request":2000000000,"max_streams":8,"max_concurrent_sessions":16}}"#
+            r#"{"t":"welcome","server_version":"0.1.0","server_name":"nas","protocol_version":2,"limits":{"max_bytes_per_request":2000000000,"max_streams":8,"max_concurrent_sessions":16}}"#
         );
     }
 
@@ -671,5 +726,29 @@ mod tests {
     fn rejects_unknown_tags() {
         assert!(ClientMsg::from_json(r#"{"t":"nope"}"#).is_err());
         assert!(ServerMsg::from_json(r#"{"seq":1}"#).is_err());
+    }
+
+    #[test]
+    fn two_way_fields_are_optional() {
+        let hello =
+            r#"{"t":"hello","session":"00000000-0000-0000-0000-000000000001","role":"control"}"#;
+        assert!(matches!(
+            ClientMsg::from_json(hello).unwrap(),
+            ClientMsg::Hello {
+                protocol_version: None,
+                ..
+            }
+        ));
+        let plain = ClientMsg::GroupCreate {
+            direction_ms: None,
+            two_way: None,
+        };
+        assert_eq!(plain.to_json(), r#"{"t":"group_create"}"#);
+        let on = ClientMsg::GroupStart {
+            direction_ms: None,
+            two_way: Some(true),
+        };
+        assert_eq!(on.to_json(), r#"{"t":"group_start","two_way":true}"#);
+        assert_eq!(PROTOCOL_VERSION, 2);
     }
 }

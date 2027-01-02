@@ -8,11 +8,18 @@ A free, self-hosted speed test for your home or office network. Run it on any ma
 
 - **Download, upload, latency, jitter and packet loss**, plus latency under load ("bufferbloat") and a rating for streaming, gaming and video calls.
 - **See every connected device**, live, with its current download or upload speed.
+- **Two-way speed test**: download and upload at the same time, as when a file downloads while a video uploads to YouTube, so you see how much each direction slows down.
 - **Test together**: a synchronised test on several devices at once, so you see what your network delivers when it's busy: total bandwidth, each device's share, and how fairly it was split.
 - **History and compare**: every run is saved under a label like "Kitchen" or "Office desk".
 - **Small and private**: one static binary in a distroless image, runs as non-root, no accounts, no cloud, no external fonts or CDN.
 
 ![Other devices testing, with their live speeds](https://raw.githubusercontent.com/puttyman/speed-test-rs/main/docs/screenshots/devices.png)
+
+### Two-way speed test
+
+In real life both directions are busy at once. Switch on **Two-way speed test** under the Start button, and the test ends with a stage that downloads and uploads at the same time. The result shows each speed alone and with both directions busy, on one graph. It works in Test together too.
+
+![Two-way result](https://raw.githubusercontent.com/puttyman/speed-test-rs/main/docs/screenshots/two-way.png)
 
 ### Test together
 

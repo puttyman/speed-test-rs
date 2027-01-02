@@ -15,7 +15,7 @@ welcome.
 
 ```bash
 rustup show                         # installs the toolchain from rust-toolchain.toml
-cargo install cargo-leptos --locked # 0.3.11, the version CI uses
+cargo install cargo-leptos --locked # 0.3.14, the version CI uses
 cargo leptos watch                  # http://127.0.0.1:3000 with live reload
 ```
 

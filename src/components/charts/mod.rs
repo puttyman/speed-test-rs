@@ -11,14 +11,16 @@ pub mod dot_plot;
 pub mod live_area;
 pub mod loss_bar;
 pub mod scale;
+pub mod sections;
 pub mod sparkline;
 pub mod stacked_area;
 pub mod strip_plot;
 
 pub use box_plot::{BoxPlotChart, BoxRow};
 pub use dot_plot::DotPlot;
-pub use live_area::{LiveArea, LivePoint, PayloadTick};
+pub use live_area::{LiveArea, LivePoint, PayloadTick, TwoWayOverlay};
 pub use loss_bar::LossBar;
+pub use sections::{AloneLine, AloneMarks, Section, SectionMarks};
 pub use sparkline::Sparkline;
 pub use stacked_area::{StackLayer, StackedArea};
 pub use strip_plot::{StripPlot, StripRow};

@@ -50,10 +50,15 @@ pub fn format_length(ms: u32) -> String {
     }
 }
 
-/// `"Download 30 s, then upload 30 s"`.
-pub fn length_summary(ms: u32) -> String {
+/// `"Download 30 s, then upload 30 s"`, and `", then both 30 s"` with the two-way stage.
+pub fn length_summary(ms: u32, two_way: bool) -> String {
     let l = format_length(ms);
-    format!("Download {l}, then upload {l}")
+    let both = if two_way {
+        format!(", then both {l}")
+    } else {
+        String::new()
+    };
+    format!("Download {l}, then upload {l}{both}")
 }
 
 /// Time left as shown in the hero: `"23 s left"`, `"4 min 5 s left"`.
@@ -150,7 +155,14 @@ mod tests {
         assert_eq!(format_length(60_000), "1 min");
         assert_eq!(format_length(90_000), "1 min 30 s");
         assert_eq!(format_length(300_000), "5 min");
-        assert_eq!(length_summary(30_000), "Download 30 s, then upload 30 s");
+        assert_eq!(
+            length_summary(30_000, false),
+            "Download 30 s, then upload 30 s"
+        );
+        assert_eq!(
+            length_summary(30_000, true),
+            "Download 30 s, then upload 30 s, then both 30 s"
+        );
         assert_eq!(time_left(22_100.0), "23 s left");
         assert_eq!(time_left(-5.0), "0 s left");
         assert_eq!(time_left(120_000.0), "2 min left");

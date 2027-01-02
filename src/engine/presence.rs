@@ -101,6 +101,7 @@ pub enum PresenceEvent {
         group: Uuid,
         host: String,
         direction_ms: Option<u32>,
+        two_way: bool,
     },
     /// Membership or state of the group this device is in.
     GroupUpdate {
@@ -109,6 +110,7 @@ pub enum PresenceEvent {
         members: Vec<Peer>,
         state: GroupState,
         direction_ms: Option<u32>,
+        two_way: bool,
     },
     /// Start `plan` in `starts_in_ms` (use [`super::start_at`]).
     GroupStart {
@@ -187,10 +189,13 @@ impl PresenceHandle {
         self.0.send(&ClientMsg::SetHidden { hidden })
     }
 
-    /// "Test together": creates a group with this device as host.
-    /// Creates a group of `direction_ms` each way (`None` = the server default).
-    pub fn create_group(&self, direction_ms: Option<u32>) -> bool {
-        self.0.send(&ClientMsg::GroupCreate { direction_ms })
+    /// "Test together": creates a group with this device as host, `direction_ms` each way
+    /// (`None` = the server default), and with `two_way` both ways at once at the end.
+    pub fn create_group(&self, direction_ms: Option<u32>, two_way: bool) -> bool {
+        self.0.send(&ClientMsg::GroupCreate {
+            direction_ms,
+            two_way: two_way.then_some(true),
+        })
     }
 
     pub fn join_group(&self, group: Uuid) -> bool {
@@ -202,9 +207,12 @@ impl PresenceHandle {
     }
 
     /// Host only: starts the group test (the server answers with `GroupStart`).
-    /// `direction_ms` replaces the group's length when given.
-    pub fn start_group(&self, direction_ms: Option<u32>) -> bool {
-        self.0.send(&ClientMsg::GroupStart { direction_ms })
+    /// `direction_ms` and `two_way` replace the group's choices when given.
+    pub fn start_group(&self, direction_ms: Option<u32>, two_way: Option<bool>) -> bool {
+        self.0.send(&ClientMsg::GroupStart {
+            direction_ms,
+            two_way,
+        })
     }
 
     /// Engine options for a run of this device: same origin, auth, device and
@@ -254,10 +262,12 @@ fn event_of(msg: ServerMsg) -> Option<PresenceEvent> {
             group,
             host,
             direction_ms,
+            two_way,
         } => PresenceEvent::GroupInvite {
             group,
             host,
             direction_ms,
+            two_way: two_way.unwrap_or(false),
         },
         ServerMsg::GroupUpdate {
             group,
@@ -265,12 +275,14 @@ fn event_of(msg: ServerMsg) -> Option<PresenceEvent> {
             members,
             state,
             direction_ms,
+            two_way,
         } => PresenceEvent::GroupUpdate {
             group,
             host,
             members,
             state,
             direction_ms,
+            two_way: two_way.unwrap_or(false),
         },
         ServerMsg::GroupStart {
             group,

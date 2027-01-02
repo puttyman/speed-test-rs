@@ -125,6 +125,11 @@ pub fn arrow_up() -> impl IntoView {
     icon("M12 20V4M6 10l6-6 6 6")
 }
 
+/// Download and upload at the same time.
+pub fn arrows_both() -> impl IntoView {
+    icon("M8 4v16M3.5 15.5 8 20l4.5-4.5M16 20V4M11.5 8.5 16 4l4.5 4.5")
+}
+
 pub fn warning() -> impl IntoView {
     icon("M12 3.5 2.5 20h19L12 3.5ZM12 10v4.5M12 17.4v.1")
 }

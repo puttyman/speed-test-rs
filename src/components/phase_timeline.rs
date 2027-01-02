@@ -1,4 +1,5 @@
-//! Phase strip (SPEC §7.3): Latency → Download → Upload → Packet loss. Each
+//! Phase strip (SPEC §7.3): Latency → Download → Upload → Packet loss, and Two-way when
+//! the test has that stage. Each
 //! phase is one cell that fills like a progress bar while it runs and then
 //! keeps its result, so progress and results share one row.
 
@@ -8,17 +9,31 @@ use super::MetricKind;
 use super::charts::Series;
 use super::icons;
 use super::info_tip::InfoTip;
+use super::result_view::INFO_TWO_WAY;
+use super::two_way::{pair_parts, pair_view};
 use crate::model::profile::{PhaseStatus, Step};
 use crate::model::protocol::Phase;
+use crate::model::units::format_ms;
 use crate::ui_state::use_ui_state;
 
-/// The four steps shown, in order.
+/// The four steps every test shows, in order.
 pub const PHASES: [(Phase, &str); 4] = [
     (Phase::Latency, "Latency"),
     (Phase::Download, "Download"),
     (Phase::Upload, "Upload"),
     (Phase::PacketLoss, "Packet loss"),
 ];
+/// The optional fifth one.
+const TWO_WAY: (Phase, &str) = (Phase::TwoWay, "Two-way");
+
+/// Display name of a measuring phase.
+pub fn phase_label(phase: Phase) -> Option<&'static str> {
+    PHASES
+        .iter()
+        .chain([&TWO_WAY])
+        .find(|(p, _)| *p == phase)
+        .map(|(_, label)| *label)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepState {
@@ -50,16 +65,19 @@ pub struct TimelineStep {
 }
 
 /// Derives the stepper from the profile's steps, their statuses so far, the
-/// running step and its progress (`0.0..=1.0`).
+/// running step and its progress (`0.0..=1.0`). Only a profile with the two-way stage gets
+/// its step.
 pub fn timeline(
     steps: &[Step],
     statuses: &[Option<PhaseStatus>],
     current: Option<usize>,
     current_progress: f64,
 ) -> Vec<TimelineStep> {
+    let two_way = steps.iter().any(|s| s.phase() == Phase::TwoWay);
     PHASES
-        .iter()
-        .map(|&(phase, label)| {
+        .into_iter()
+        .chain(two_way.then_some(TWO_WAY))
+        .map(|(phase, label)| {
             let idx: Vec<usize> = steps
                 .iter()
                 .enumerate()
@@ -143,10 +161,7 @@ pub fn PhaseCell(
     vt_name: Signal<String>,
 ) -> impl IntoView {
     let ui = use_ui_state();
-    let label = PHASES
-        .iter()
-        .find(|(p, _)| *p == phase)
-        .map_or("", |(_, n)| n);
+    let label = phase_label(phase).unwrap_or_default();
     let (series, icon) = match phase {
         Phase::Download => (Series::Download.class(), icons::arrow_down().into_any()),
         Phase::Upload => (Series::Upload.class(), icons::arrow_up().into_any()),
@@ -163,21 +178,7 @@ pub fn PhaseCell(
             .map(|v| kind.format(Some(v), ui.units.get()))
     });
     view! {
-        <li
-            class=move || format!("phase-cell {series} {}", state.get().class())
-            aria-current=move || (state.get() == StepState::Active).then_some("step")
-            data-phase=label
-        >
-            <span
-                class="phase-fill"
-                aria-hidden="true"
-                style=move || format!("transform:scaleX({:.3})", step.get().map_or(0.0, |s| s.fill))
-            ></span>
-            <div class="phase-head">
-                <span class="phase-icon" aria-hidden="true">{icon}</span>
-                <span class="phase-label">{label}</span>
-                <InfoTip topic=label text=info/>
-            </div>
+        <Cell step=step class=series icon=icon label=label info=info>
             {move || match shown.get() {
                 Some((v, u)) => {
                     view! {
@@ -206,6 +207,93 @@ pub fn PhaseCell(
             <p class="phase-detail">
                 {move || detail.get().filter(|_| shown.with(Option::is_some)).unwrap_or_default()}
             </p>
+        </Cell>
+    }
+}
+
+/// The two-way stage: both speeds, and the delay while both directions were busy.
+#[component]
+pub fn TwoWayCell(
+    #[prop(into)] steps: Signal<Vec<TimelineStep>>,
+    #[prop(into)] down: Signal<Option<f64>>,
+    #[prop(into)] up: Signal<Option<f64>>,
+    #[prop(into)] latency: Signal<Option<f64>>,
+    #[prop(into)] running: Signal<bool>,
+    #[prop(into)] finished: Signal<bool>,
+) -> impl IntoView {
+    let ui = use_ui_state();
+    let (phase, label) = TWO_WAY;
+    let step = Memo::new(move |_| steps.with(|s| s.iter().find(|s| s.phase == phase).copied()));
+    let state = Memo::new(move |_| step.get().map_or(StepState::Pending, |s| s.state));
+    let shown = Memo::new(move |_| {
+        (state.get() != StepState::Active)
+            .then(|| pair_parts(down.get(), up.get(), ui.units.get()))
+            .flatten()
+    });
+    view! {
+        <Cell
+            step=step
+            class="is-two-way"
+            icon=icons::arrows_both().into_any()
+            label=label
+            info=INFO_TWO_WAY
+        >
+            {move || match shown.get() {
+                Some(parts) => {
+                    view! { <p class="phase-value phase-pair">{pair_view(parts)}</p> }.into_any()
+                }
+                None => {
+                    view! {
+                        <p class="phase-missing">
+                            {move || missing_text(state.get(), running.get(), finished.get())}
+                        </p>
+                    }
+                        .into_any()
+                }
+            }}
+            <p class="phase-detail">
+                {move || {
+                    latency
+                        .get()
+                        .filter(|_| shown.with(Option::is_some))
+                        .map(|ms| {
+                            let (v, u) = format_ms(ms);
+                            format!("{v} {u} under load")
+                        })
+                }}
+            </p>
+        </Cell>
+    }
+}
+
+/// The frame of a cell: its progress, icon, name and explanation.
+#[component]
+fn Cell(
+    step: Memo<Option<TimelineStep>>,
+    class: &'static str,
+    icon: AnyView,
+    label: &'static str,
+    info: &'static str,
+    children: Children,
+) -> impl IntoView {
+    let state = Memo::new(move |_| step.get().map_or(StepState::Pending, |s| s.state));
+    view! {
+        <li
+            class=move || format!("phase-cell {class} {}", state.get().class())
+            aria-current=move || (state.get() == StepState::Active).then_some("step")
+            data-phase=label
+        >
+            <span
+                class="phase-fill"
+                aria-hidden="true"
+                style=move || format!("transform:scaleX({:.3})", step.get().map_or(0.0, |s| s.fill))
+            ></span>
+            <div class="phase-head">
+                <span class="phase-icon" aria-hidden="true">{icon}</span>
+                <span class="phase-label">{label}</span>
+                <InfoTip topic=label text=info/>
+            </div>
+            {children()}
         </li>
     }
 }
@@ -286,5 +374,19 @@ mod tests {
         assert_eq!(missing_text(Pending, false, false), "Not tested yet");
         assert_eq!(missing_text(Skipped, false, false), "Not in this profile");
         assert_eq!(missing_text(Skipped, false, true), "Unavailable");
+    }
+
+    #[test]
+    fn two_way_adds_a_fifth_cell() {
+        let steps = Profile::quick().with_two_way().steps;
+        let t = timeline(&steps, &vec![None; steps.len()], None, 0.0);
+        assert_eq!(
+            (t.len(), t[4].phase, t[4].label),
+            (5, Phase::TwoWay, "Two-way")
+        );
+        assert_eq!(timeline(&Profile::quick().steps, &[], None, 0.0).len(), 4);
+        assert_eq!(phase_label(Phase::TwoWay), Some("Two-way"));
+        assert_eq!(phase_label(Phase::Upload), Some("Upload"));
+        assert_eq!(phase_label(Phase::Pause), None);
     }
 }

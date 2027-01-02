@@ -6,8 +6,10 @@
 //! The server answers `Welcome{...}`, or `Error{...}` followed by a Close frame.
 //!
 //! - **probe**: `Ping{seq}` → `Pong{seq}`, immediately.
-//! - **data**: one request at a time. `Download{id, bytes}` → `bytes` of binary frames (64
-//!   KiB each, the last one shorter) then `DownloadDone{id, server_ms}`.
+//! - **data**: one transfer at a time. `Download{id, bytes}` → `bytes` of binary frames (64
+//!   KiB each, the last one shorter) then `DownloadDone{id, server_ms}`. Up to
+//!   [`MAX_ORDERED_DOWNLOADS`] more can be ordered meanwhile, and follow without a pause;
+//!   anything else sent during a download, except `Abort`, is ignored.
 //!   `Upload{id, bytes}` followed by `bytes` of binary frames → `UploadDone{id, bytes,
 //!   server_ms}`. `Abort` (on this socket or the session's control socket) stops the
 //!   current transfer, which then ends with `Error{code: Conflict, message: "aborted"}`
@@ -30,6 +32,7 @@
 //! `permessage-deflate` is never negotiated (Axum doesn't implement it), so random payload
 //! bytes go over the wire as-is.
 
+use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -74,8 +77,12 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// WebSocket Ping interval on control sockets.
 pub const CONTROL_PING_INTERVAL: Duration = Duration::from_secs(10);
-/// Data sockets allowed per session (`streams`, SPEC §5.5).
+/// Streams a client may use in each direction (advertised as `max_streams`, SPEC §5.5).
 pub const MAX_STREAMS: u8 = 8;
+/// Data sockets allowed per session: [`MAX_STREAMS`] for each direction of a two-way stage.
+pub const MAX_DATA_SOCKETS: usize = 2 * MAX_STREAMS as usize;
+/// How many more downloads a client may order on a data socket while one is running.
+pub const MAX_ORDERED_DOWNLOADS: usize = 4;
 
 // Close codes (RFC 6455 §7.4.1).
 const CLOSE_NORMAL: u16 = 1000;
@@ -157,7 +164,7 @@ impl MeasureState {
             max_streams: MAX_STREAMS,
             max_concurrent_sessions: u32::try_from(config.max_sessions).unwrap_or(u32::MAX),
         };
-        let sessions = SessionRegistry::new(config.max_sessions, usize::from(MAX_STREAMS));
+        let sessions = SessionRegistry::new(config.max_sessions, MAX_DATA_SOCKETS);
         if sessions.start_sampler().is_none() {
             tracing::warn!("no Tokio runtime: live session rates are disabled");
         }
@@ -253,6 +260,8 @@ fn truncate(s: &str, max: usize) -> String {
 struct Hello {
     session: Uuid,
     device: Option<DeviceInfo>,
+    /// The page's protocol version (1 when it sent none).
+    protocol: u32,
 }
 
 /// Waits for `Hello`, checks the role and the token. On failure the socket has been sent
@@ -278,6 +287,7 @@ async fn handshake(socket: &mut WebSocket, config: &Config, role: Role) -> Optio
         role: hello_role,
         device,
         auth,
+        protocol_version,
     }) = msg
     else {
         reject(
@@ -304,7 +314,11 @@ async fn handshake(socket: &mut WebSocket, config: &Config, role: Role) -> Optio
         reject(socket, ErrorCode::BadRequest, &message, CLOSE_PROTOCOL).await;
         return None;
     }
-    Some(Hello { session, device })
+    Some(Hello {
+        session,
+        device,
+        protocol: protocol_version.unwrap_or(1),
+    })
 }
 
 fn welcome(state: &AppState) -> ServerMsg {
@@ -435,8 +449,35 @@ async fn data_socket(mut socket: WebSocket, state: AppState) {
     let mut abort = session.abort_signal();
     abort.mark_unchanged();
     let mut upload: Option<Upload> = None;
+    // Downloads ordered while one was running.
+    let mut ordered: VecDeque<(u32, u64)> = VecDeque::new();
 
     loop {
+        if let Some((id, bytes)) = ordered.pop_front() {
+            let reply = match check_size(&state, bytes) {
+                Some(err) => err,
+                None => {
+                    let payload = &state.measure.payload;
+                    let run = run_download(
+                        &mut sink,
+                        &mut stream,
+                        &mut abort,
+                        payload,
+                        &guard,
+                        (id, bytes),
+                        &mut ordered,
+                    );
+                    match run.await {
+                        ControlFlow::Continue(reply) => reply,
+                        ControlFlow::Break(()) => return,
+                    }
+                }
+            };
+            if send_msg(&mut sink, &reply).await.is_err() {
+                return;
+            }
+            continue;
+        }
         let frame = tokio::select! {
             frame = tokio::time::timeout(IDLE_TIMEOUT, stream.next()) => frame,
             changed = abort.changed() => {
@@ -512,24 +553,8 @@ async fn data_socket(mut socket: WebSocket, state: AppState) {
                 }
             }
             Incoming::Msg(ClientMsg::Download { id, bytes }) => {
-                if let Some(err) = check_size(&state, bytes) {
-                    Some(err)
-                } else {
-                    match run_download(
-                        &mut sink,
-                        &mut stream,
-                        &mut abort,
-                        &state.measure.payload,
-                        &guard,
-                        id,
-                        bytes,
-                    )
-                    .await
-                    {
-                        ControlFlow::Continue(reply) => Some(reply),
-                        ControlFlow::Break(()) => return,
-                    }
-                }
+                ordered.push_back((id, bytes));
+                None
             }
             Incoming::Msg(_) => Some(ServerMsg::error(
                 ErrorCode::BadRequest,
@@ -588,15 +613,16 @@ fn mbps(bytes: u64, ms: f64) -> f64 {
 }
 
 /// Sends `bytes` of payload, watching the socket (and the session's abort signal) for an
-/// `Abort`. Returns the message that ends the transfer, or `Break` if the socket is gone.
+/// `Abort`. Further downloads asked for meanwhile go to `ordered`; an abort drops them too.
+/// Returns the message that ends the transfer, or `Break` if the socket is gone.
 async fn run_download(
     sink: &mut SplitSink<WebSocket, Message>,
     stream: &mut SplitStream<WebSocket>,
     abort: &mut watch::Receiver<u64>,
     payload: &Payload,
     guard: &SocketGuard,
-    id: u32,
-    bytes: u64,
+    (id, bytes): (u32, u64),
+    ordered: &mut VecDeque<(u32, u64)>,
 ) -> ControlFlow<(), ServerMsg> {
     let session = guard.session().clone();
     let transfer = guard.begin_transfer();
@@ -631,6 +657,11 @@ async fn run_download(
                     Incoming::Msg(ClientMsg::Abort) => break false,
                     Incoming::Binary(b) => session.add_received(b.len() as u64),
                     Incoming::Other => {}
+                    Incoming::Msg(ClientMsg::Download { id, bytes })
+                        if ordered.len() < MAX_ORDERED_DOWNLOADS =>
+                    {
+                        ordered.push_back((id, bytes));
+                    }
                     _ => protocol_error = true,
                 },
             }
@@ -640,6 +671,7 @@ async fn run_download(
     session.touch();
     let server_ms = started.elapsed().as_secs_f64() * 1000.0;
     if !completed {
+        ordered.clear();
         tracing::debug!(session = %session.id(), id, "download aborted");
         return ControlFlow::Continue(aborted(id));
     }
@@ -674,6 +706,10 @@ async fn control_socket(mut socket: WebSocket, state: AppState, peer_ip: Option<
         Ok(g) => g,
         Err(r) => return reject(&mut socket, r.code, &r.message, close_code_for(r.code)).await,
     };
+    state
+        .measure
+        .sessions
+        .set_protocol(hello.session, hello.protocol);
     if send_msg(&mut socket, &welcome(&state)).await.is_err() {
         return;
     }
@@ -804,8 +840,11 @@ impl ControlCtx<'_> {
                 sdp_mid,
                 sdp_m_line_index,
             } => self.rtc_ice(candidate, sdp_mid, sdp_m_line_index).await,
-            ClientMsg::GroupCreate { direction_ms } => {
-                if let Err(e) = self.state.groups.create(id, direction_ms) {
+            ClientMsg::GroupCreate {
+                direction_ms,
+                two_way,
+            } => {
+                if let Err(e) = self.state.groups.create(id, direction_ms, two_way) {
                     self.reply(e.to_msg()).await;
                 }
             }
@@ -819,12 +858,15 @@ impl ControlCtx<'_> {
                     self.reply(e.to_msg()).await;
                 }
             }
-            ClientMsg::GroupStart { direction_ms } => {
+            ClientMsg::GroupStart {
+                direction_ms,
+                two_way,
+            } => {
                 let ctx = StartContext {
                     storage: self.state.storage.clone(),
                     client_ip: self.peer_ip,
                 };
-                if let Err(e) = self.state.groups.start(id, direction_ms, ctx) {
+                if let Err(e) = self.state.groups.start(id, direction_ms, two_way, ctx) {
                     self.reply(e.to_msg()).await;
                 }
             }

@@ -176,6 +176,10 @@ pub fn validate_run(run: &RunResult) -> Result<(), String> {
         ("download_avg_bps", s.download_avg_bps),
         ("upload_peak_bps", s.upload_peak_bps),
         ("upload_avg_bps", s.upload_avg_bps),
+        ("two_way_download_bps", s.two_way_download_bps),
+        ("two_way_upload_bps", s.two_way_upload_bps),
+        ("two_way_latency_ms", s.two_way_latency_ms),
+        ("two_way_jitter_ms", s.two_way_jitter_ms),
     ];
     for (name, v) in non_negative {
         if v.is_some_and(|v| !v.is_finite() || v < 0.0) {
@@ -188,6 +192,12 @@ pub fn validate_run(run: &RunResult) -> Result<(), String> {
         .is_some_and(|v| !(0.0..=1.0).contains(&v))
     {
         return Err("summary.packet_loss_ratio must be between 0 and 1".into());
+    }
+    if run
+        .two_way
+        .is_some_and(|t| t.end_ms < t.start_ms || u64::from(t.end_ms) > MAX_DURATION_MS)
+    {
+        return Err("two_way must end after it starts and within an hour".into());
     }
     let p = &run.points;
     if [
@@ -593,6 +603,8 @@ async fn get_group(State(state): State<AppState>, Path(id): Path<String>) -> Api
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::profile::PhaseStatus;
+    use crate::model::result::TwoWayRecord;
     use crate::server::config::{Config, ServeArgs};
     use crate::server::router::router;
     use crate::server::storage::test_support::{sample_run, temp_storage, ts};
@@ -878,6 +890,23 @@ mod tests {
         assert_eq!(t.post_run(&run).await.0, StatusCode::BAD_REQUEST);
         let run = sample_run("not a time", None, "d", 100.0);
         assert_eq!(t.post_run(&run).await.0, StatusCode::BAD_REQUEST);
+        let mut run = sample_run(&ts(10, 9, 0), None, "d", 100.0);
+        run.summary.two_way_download_bps = Some(-1.0);
+        assert_eq!(t.post_run(&run).await.0, StatusCode::BAD_REQUEST);
+        // JSON has no NaN, so this one can only be checked directly.
+        run.summary.two_way_download_bps = None;
+        run.summary.two_way_latency_ms = Some(f64::NAN);
+        assert!(validate_run(&run).is_err());
+        run.summary.two_way_latency_ms = None;
+        let hour = u32::try_from(MAX_DURATION_MS).unwrap();
+        for (start_ms, end_ms, valid) in [(5, 4, false), (0, hour + 1, false), (0, hour, true)] {
+            run.two_way = Some(TwoWayRecord {
+                status: PhaseStatus::Done,
+                start_ms,
+                end_ms,
+            });
+            assert_eq!(validate_run(&run).is_ok(), valid, "{start_ms}..{end_ms}");
+        }
 
         // Duplicate id.
         let run = sample_run(&ts(10, 9, 0), None, "d", 100.0);

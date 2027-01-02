@@ -6,7 +6,7 @@ use super::quality_card::class_label;
 use crate::model::history::LabelSummary;
 use crate::model::result::{GroupResult, Summary};
 use crate::model::scores::{Classification, Scores};
-use crate::model::units::{Unit, format_ms, format_percent, format_rate};
+use crate::model::units::{Unit, format_ms, format_percent, format_rate, join_names};
 
 /// Bandwidth a 4K video stream is planned with.
 const UHD_STREAM_BPS: f64 = 25e6;
@@ -14,16 +14,6 @@ const UHD_STREAM_BPS: f64 = 25e6;
 const SAME_RATIO: f64 = 0.05;
 /// A group shared evenly when its fastest device got less than this times its slowest.
 const EVEN_RATIO: f64 = 1.5;
-
-/// `"A"`, `"A and B"`, `"A, B and C"`.
-pub fn join_names<S: AsRef<str>>(names: &[S]) -> String {
-    let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
-    match names.as_slice() {
-        [] => String::new(),
-        [one] => (*one).to_string(),
-        [init @ .., last] => format!("{} and {last}", init.join(", ")),
-    }
-}
 
 /// `"640 Mbps"`.
 pub fn rate_text(bps: f64, unit: Unit) -> String {
@@ -193,14 +183,6 @@ mod tests {
     }
 
     #[test]
-    fn names() {
-        assert_eq!(join_names::<&str>(&[]), "");
-        assert_eq!(join_names(&["A"]), "A");
-        assert_eq!(join_names(&["A", "B"]), "A and B");
-        assert_eq!(join_names(&["A", "B", "C"]), "A, B and C");
-    }
-
-    #[test]
     fn headlines() {
         use Classification::*;
         let text = |a, b, c| headline(&scores(a, b, c)).unwrap();
@@ -293,6 +275,9 @@ mod tests {
             incomplete: down.is_none(),
             download_peak_bps: None,
             upload_peak_bps: None,
+            two_way_download_bps: None,
+            two_way_upload_bps: None,
+            two_way_latency_ms: None,
             series: Vec::new(),
         }
     }
@@ -309,6 +294,9 @@ mod tests {
             fairness_upload: None,
             server_link_bps: None,
             bottleneck_warning: false,
+            aggregate_two_way_download_bps: None,
+            aggregate_two_way_upload_bps: None,
+            two_way: None,
         }
     }
 

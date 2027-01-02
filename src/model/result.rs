@@ -69,6 +69,16 @@ pub struct Summary {
     pub download_avg_bps: Option<f64>,
     pub upload_peak_bps: Option<f64>,
     pub upload_avg_bps: Option<f64>,
+    /// The optional two-way stage (SPEC §5.3): speeds and delay while both directions were
+    /// busy. `None` without the stage, or when it failed. No other value includes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_way_download_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_way_upload_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_way_latency_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_way_jitter_ms: Option<f64>,
 }
 
 impl Summary {
@@ -207,6 +217,9 @@ pub const SERIES_MIN_INTERVAL_MS: f64 = 250.0;
 pub const SERIES_GAP_MS: f64 = 1000.0;
 /// Window of the peak throughput.
 pub const PEAK_WINDOW_MS: f64 = 1000.0;
+/// Streams per direction of a two-way stage over HTTP. Not more, because browsers allow about six
+/// connections to one server, and the latency probes need one.
+pub const TWO_WAY_HTTP_STREAMS: u8 = 2;
 /// The start of a timed window left out of the average (TCP ramp-up and the
 /// request size growth); at most a fifth of the window.
 pub const AVG_RAMP_SKIP_MS: f64 = 1000.0;
@@ -306,7 +319,44 @@ impl PhaseRecord {
     }
 }
 
+/// When a two-way stage ran (ms since the run or group plan started) and how it ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwoWayRecord {
+    pub status: PhaseStatus,
+    pub start_ms: u32,
+    pub end_ms: u32,
+}
+
 impl RunResult {
+    /// Whether the two-way speeds may be compared with the one-way speeds of this run.
+    /// Quick only sends small requests, so its one-way speed can read too low on a fast
+    /// link; over HTTP the two-way stage always uses [`TWO_WAY_HTTP_STREAMS`] streams.
+    pub fn two_way_comparable(&self) -> bool {
+        self.profile != "quick"
+            && (self.transport != Transport::Http || self.streams <= TWO_WAY_HTTP_STREAMS)
+    }
+
+    /// The average speed of `dir` alone, to compare the two-way speed with, which is an average
+    /// too. The result of the direction itself is the 90th percentile of its requests: on an
+    /// uneven link that is above the average, and every two-way stage would look slower.
+    pub fn alone_bps(&self, dir: Direction) -> Option<f64> {
+        let (timed, points) = match dir {
+            Direction::Download => (self.summary.download_avg_bps, &self.points.download),
+            Direction::Upload => (self.summary.upload_avg_bps, &self.points.upload),
+        };
+        timed
+            .or_else(|| {
+                let (bytes, ms) = points
+                    .iter()
+                    .filter(|p| p.duration_ms > 0.0)
+                    .fold((0, 0.0), |(bytes, ms), p| {
+                        (bytes + p.bytes, ms + p.duration_ms)
+                    });
+                (ms > 0.0).then_some(bytes as f64 * 8.0 / (ms / 1000.0))
+            })
+            .filter(|bps| bps.is_finite() && *bps > 0.0)
+    }
+
     /// Download (and upload) time of a timed run, from its phases.
     pub fn timed_direction_ms(&self) -> Option<u32> {
         self.phases
@@ -317,11 +367,13 @@ impl RunResult {
 }
 
 impl RampState {
-    /// One record per step; steps without a status count as skipped.
+    /// One record per step; steps without a status count as skipped. The two-way stage has
+    /// its own field in the result: versions before 0.4.0 can't read a run with its phase.
     pub fn phase_records(&self) -> Vec<PhaseRecord> {
         self.steps()
             .iter()
             .enumerate()
+            .filter(|(_, s)| s.phase() != Phase::TwoWay)
             .map(|(i, s)| PhaseRecord::from_step(s, self.status(i).unwrap_or(PhaseStatus::Skipped)))
             .collect()
     }
@@ -357,6 +409,9 @@ pub struct RunResult {
     pub points: Points,
     #[serde(default)]
     pub phases: Vec<PhaseRecord>,
+    /// The two-way stage, if the run had one. Not in `phases`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_way: Option<TwoWayRecord>,
     pub duration_ms: u64,
 }
 
@@ -376,6 +431,88 @@ pub struct LoadedLatencySample {
     pub transfer_elapsed_ms: f64,
 }
 
+/// Everything measured in the two-way stage, apart from the ordinary measurements.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TwoWayMeasurements {
+    pub record: TwoWayRecord,
+    /// Scheduled length of the stage.
+    pub duration_ms: u32,
+    /// Bytes received so far, during the stage; empty when no request was finished.
+    pub download: Vec<ProgressSample>,
+    /// Bytes the server has confirmed so far, from the start of the stage; empty when there are
+    /// none. Not the browser's own counter: it counts what was passed on to the system, which
+    /// on a slow link can be seconds ahead of what has arrived.
+    pub upload: Vec<ProgressSample>,
+    pub latency: Vec<LoadedLatencySample>,
+}
+
+impl TwoWayMeasurements {
+    /// The speed of `dir`: bytes moved over time, after the first second (at most a fifth of
+    /// the stage), in which the other direction is still getting up to speed.
+    ///
+    /// Not the p90 of the requests, as for one direction: on a shared link, requests of one
+    /// direction wait while the other one runs, and each direction has its best moments at
+    /// other times. Two such numbers would add up to far more than the link can carry.
+    fn speed(&self, dir: Direction) -> Option<f64> {
+        let readings = match dir {
+            Direction::Download => &self.download,
+            Direction::Upload => &self.upload,
+        };
+        let start = f64::from(self.record.start_ms);
+        window_avg_bps(readings, start, start + f64::from(self.duration_ms))
+            .filter(|bps| *bps > 0.0)
+            .or_else(|| {
+                // Nothing moved after the first second: everything there is.
+                let (a, b) = (readings.first()?, readings.last()?);
+                let secs = (b.t_ms - a.t_ms) / 1000.0;
+                (secs > 0.0).then(|| b.bytes.saturating_sub(a.bytes) as f64 * 8.0 / secs)
+            })
+            .filter(|bps| *bps > 0.0)
+    }
+}
+
+/// Bandwidth values (bps) that count: duration ≥ `bandwidth_min_request_ms`
+/// or from a bypassing step.
+///
+/// On a very fast link every request can finish under `bandwidth_min_request_ms`. Rather
+/// than reporting nothing, the samples of the longest-running request size are used then.
+fn valid_bps(samples: &[BandwidthSample], config: &Config) -> Vec<f64> {
+    let valid: Vec<f64> = samples
+        .iter()
+        .filter(|s| s.bypass_min_duration || s.point.duration_ms >= config.bandwidth_min_request_ms)
+        .map(|s| s.point.bps)
+        .collect();
+    if !valid.is_empty() {
+        return valid;
+    }
+    let Some(max_bytes) = samples
+        .iter()
+        .filter(|s| s.point.duration_ms > 0.0 && s.point.bps.is_finite())
+        .map(|s| s.point.bytes)
+        .max()
+    else {
+        return Vec::new();
+    };
+    samples
+        .iter()
+        .filter(|s| s.point.bytes == max_bytes && s.point.duration_ms > 0.0)
+        .map(|s| s.point.bps)
+        .filter(|bps| bps.is_finite())
+        .collect()
+}
+
+/// Loaded RTTs that count: taken once the transfer ran for ≥ `loaded_request_min_ms`,
+/// keeping only the latest `loaded_latency_max_points`.
+fn loaded_rtts(samples: &[LoadedLatencySample], config: &Config) -> Vec<f64> {
+    let valid: Vec<f64> = samples
+        .iter()
+        .filter(|s| s.transfer_elapsed_ms >= config.loaded_request_min_ms)
+        .map(|s| s.rtt_ms)
+        .collect();
+    let skip = valid.len().saturating_sub(config.loaded_latency_max_points);
+    valid[skip..].to_vec()
+}
+
 /// Accumulates raw measurements during a run. Pure; reduce with [`summarize`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -393,6 +530,8 @@ pub struct Measurements {
     pub upload_progress: Vec<ProgressSample>,
     /// Windows of the timed transfer steps.
     pub timed_windows: Vec<TimedWindow>,
+    /// The two-way stage, once it has ended.
+    pub two_way: Option<TwoWayMeasurements>,
 }
 
 impl Measurements {
@@ -453,7 +592,7 @@ impl Measurements {
         });
     }
 
-    fn progress(&self, dir: Direction) -> &[ProgressSample] {
+    pub fn progress(&self, dir: Direction) -> &[ProgressSample] {
         match dir {
             Direction::Download => &self.download_progress,
             Direction::Upload => &self.upload_progress,
@@ -480,54 +619,18 @@ impl Measurements {
         }
     }
 
-    /// Bandwidth values (bps) that count: duration ≥ `bandwidth_min_request_ms`
-    /// or from a bypassing step.
-    ///
-    /// On a very fast link every request can finish under `bandwidth_min_request_ms`. Rather
-    /// than reporting nothing, the samples of the longest-running request size are used then.
+    /// Bandwidth values (bps) that count (see [`valid_bps`]).
     pub fn valid_bandwidth(&self, dir: Direction, config: &Config) -> Vec<f64> {
-        let samples = self.samples(dir);
-        let valid: Vec<f64> = samples
-            .iter()
-            .filter(|s| {
-                s.bypass_min_duration || s.point.duration_ms >= config.bandwidth_min_request_ms
-            })
-            .map(|s| s.point.bps)
-            .collect();
-        if !valid.is_empty() {
-            return valid;
-        }
-        let Some(max_bytes) = samples
-            .iter()
-            .filter(|s| s.point.duration_ms > 0.0 && s.point.bps.is_finite())
-            .map(|s| s.point.bytes)
-            .max()
-        else {
-            return Vec::new();
-        };
-        samples
-            .iter()
-            .filter(|s| s.point.bytes == max_bytes && s.point.duration_ms > 0.0)
-            .map(|s| s.point.bps)
-            .filter(|bps| bps.is_finite())
-            .collect()
+        valid_bps(self.samples(dir), config)
     }
 
-    /// Loaded RTTs that count: taken once the transfer ran for
-    /// ≥ `loaded_request_min_ms`, keeping only the latest
-    /// `loaded_latency_max_points`.
+    /// Loaded RTTs that count (see [`loaded_rtts`]).
     pub fn loaded_latency(&self, dir: Direction, config: &Config) -> Vec<f64> {
-        let src = match dir {
+        let samples = match dir {
             Direction::Download => &self.down_loaded_latency,
             Direction::Upload => &self.up_loaded_latency,
         };
-        let valid: Vec<f64> = src
-            .iter()
-            .filter(|s| s.transfer_elapsed_ms >= config.loaded_request_min_ms)
-            .map(|s| s.rtt_ms)
-            .collect();
-        let skip = valid.len().saturating_sub(config.loaded_latency_max_points);
-        valid[skip..].to_vec()
+        loaded_rtts(samples, config)
     }
 
     /// Raw points for the stored result (loaded latency already filtered).
@@ -547,6 +650,8 @@ impl Measurements {
 
 /// Applies the reducers: p90 bandwidth over valid samples, p50 latency,
 /// jitter, and filtered loaded latency (percentiles come from `config`).
+/// The two-way stage has its own values: average speeds (see [`TwoWayMeasurements`]) and the
+/// same latency reducers.
 pub fn summarize(m: &Measurements, config: &Config) -> Summary {
     let bw = |dir| stats::percentile(&m.valid_bandwidth(dir, config), config.bandwidth_percentile);
     let lat = |v: &[f64]| stats::percentile(v, config.latency_percentile);
@@ -554,6 +659,11 @@ pub fn summarize(m: &Measurements, config: &Config) -> Summary {
     let up_loaded = m.loaded_latency(Direction::Upload, config);
     let (download_peak_bps, download_avg_bps) = m.timed_rates(Direction::Download);
     let (upload_peak_bps, upload_avg_bps) = m.timed_rates(Direction::Upload);
+    let two_way = m
+        .two_way
+        .as_ref()
+        .filter(|t| t.record.status == PhaseStatus::Done);
+    let two_way_rtts = two_way.map_or_else(Vec::new, |t| loaded_rtts(&t.latency, config));
     Summary {
         download_bps: bw(Direction::Download),
         upload_bps: bw(Direction::Upload),
@@ -568,6 +678,10 @@ pub fn summarize(m: &Measurements, config: &Config) -> Summary {
         download_avg_bps,
         upload_peak_bps,
         upload_avg_bps,
+        two_way_download_bps: two_way.and_then(|t| t.speed(Direction::Download)),
+        two_way_upload_bps: two_way.and_then(|t| t.speed(Direction::Upload)),
+        two_way_latency_ms: lat(&two_way_rtts),
+        two_way_jitter_ms: stats::jitter(&two_way_rtts),
     }
 }
 
@@ -604,6 +718,13 @@ pub struct GroupMemberInput {
     pub download_peak_bps: Option<f64>,
     #[serde(default)]
     pub upload_peak_bps: Option<f64>,
+    /// Averages over the two-way window, and the device's own latency during it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_way_download_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_way_upload_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_way_latency_ms: Option<f64>,
 }
 
 /// A member's result within a group test.
@@ -630,6 +751,13 @@ pub struct GroupMember {
     pub download_peak_bps: Option<f64>,
     #[serde(default)]
     pub upload_peak_bps: Option<f64>,
+    /// Averages over the two-way window, and the device's own latency during it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_way_download_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_way_upload_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_way_latency_ms: Option<f64>,
 }
 
 /// Result of a synchronized group test (SPEC §5.11), computed by the server.
@@ -653,6 +781,15 @@ pub struct GroupResult {
     /// Aggregate ≥ 90% of the server link: the server may be the bottleneck.
     #[serde(default)]
     pub bottleneck_warning: bool,
+    /// Sums over the members that completed the two-way stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregate_two_way_download_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregate_two_way_upload_bps: Option<f64>,
+    /// The two-way stage of the plan, if it had one (set by the server after
+    /// [`compute`](Self::compute)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_way: Option<TwoWayRecord>,
 }
 
 impl GroupResult {
@@ -681,6 +818,8 @@ impl GroupResult {
         let total = |v: &[f64]| (!v.is_empty()).then(|| v.iter().sum::<f64>());
         let agg_down = total(&downs);
         let agg_up = total(&ups);
+        let agg_two_way_down = total(&complete_values(&members, |m| m.two_way_download_bps));
+        let agg_two_way_up = total(&complete_values(&members, |m| m.two_way_upload_bps));
         let share = |incomplete: bool, value: Option<f64>, agg: Option<f64>| {
             if incomplete {
                 return None;
@@ -690,11 +829,12 @@ impl GroupResult {
                 _ => None,
             }
         };
+        // Links are full duplex, so each direction is compared on its own.
         let bottleneck_warning = server_link_bps.is_some_and(|link| {
             link > 0.0
-                && agg_down
+                && [agg_down, agg_up, agg_two_way_down, agg_two_way_up]
                     .into_iter()
-                    .chain(agg_up)
+                    .flatten()
                     .any(|a| a >= BOTTLENECK_RATIO * link)
         });
 
@@ -715,6 +855,9 @@ impl GroupResult {
                 series: m.series,
                 download_peak_bps: m.download_peak_bps,
                 upload_peak_bps: m.upload_peak_bps,
+                two_way_download_bps: m.two_way_download_bps,
+                two_way_upload_bps: m.two_way_upload_bps,
+                two_way_latency_ms: m.two_way_latency_ms,
             })
             .collect();
 
@@ -729,6 +872,9 @@ impl GroupResult {
             fairness_upload: stats::jain_fairness(&ups),
             server_link_bps,
             bottleneck_warning,
+            aggregate_two_way_download_bps: agg_two_way_down,
+            aggregate_two_way_upload_bps: agg_two_way_up,
+            two_way: None,
         }
     }
 
@@ -924,6 +1070,16 @@ mod tests {
         assert_eq!(recs[2].bytes, Some(100_000));
     }
 
+    #[test]
+    fn stored_phases_leave_out_two_way() {
+        let p = Profile::quick().with_two_way();
+        let mut ramp = RampState::new(&p, &Config::default());
+        ramp.skip_remaining();
+        let records = ramp.phase_records();
+        assert_eq!(records.len(), p.steps.len() - 1);
+        assert!(records.iter().all(|r| r.kind != Phase::TwoWay));
+    }
+
     fn sample_run() -> RunResult {
         let cfg = Config::default();
         let mut m = Measurements::new();
@@ -964,6 +1120,7 @@ mod tests {
                 &Step::download(1_000_000, 8),
                 PhaseStatus::Done,
             )],
+            two_way: None,
             duration_ms: 5123,
         }
     }
@@ -1119,6 +1276,9 @@ mod tests {
             }],
             download_peak_bps: None,
             upload_peak_bps: None,
+            two_way_download_bps: None,
+            two_way_upload_bps: None,
+            two_way_latency_ms: None,
         }
     }
 
@@ -1179,5 +1339,207 @@ mod tests {
         assert_eq!(g.aggregate_download_bps, None);
         assert_eq!(g.fairness_download, None);
         assert_eq!(g.members[0].download_share, None);
+    }
+
+    fn rtt(rtt_ms: f64, transfer_elapsed_ms: f64) -> LoadedLatencySample {
+        LoadedLatencySample {
+            rtt_ms,
+            transfer_elapsed_ms,
+        }
+    }
+
+    fn stage() -> TwoWayMeasurements {
+        TwoWayMeasurements {
+            record: TwoWayRecord {
+                status: PhaseStatus::Done,
+                start_ms: 20_000,
+                end_ms: 30_000,
+            },
+            duration_ms: 10_000,
+            // 10 Mbps in the first second, 100 Mbps after it.
+            download: readings(
+                20_000.0,
+                30_000.0,
+                |t| if t < 21_000.0 { 10.0 } else { 100.0 },
+            ),
+            upload: readings(20_000.0, 30_000.0, |_| 10.0),
+            latency: vec![rtt(500.0, 100.0), rtt(38.0, 400.0), rtt(38.0, 800.0)],
+        }
+    }
+
+    #[test]
+    fn two_way_has_its_own_numbers() {
+        let cfg = Config::default();
+        let mut m = Measurements::new();
+        m.push_latency(2.0);
+        m.push_bandwidth(
+            Direction::Download,
+            BandwidthPoint::new(7_500_000, 100.0, None),
+            false,
+        );
+        m.push_bandwidth(
+            Direction::Upload,
+            BandwidthPoint::new(6_500_000, 100.0, None),
+            false,
+        );
+        let (before, points) = (summarize(&m, &cfg), m.points(&cfg));
+        m.two_way = Some(stage());
+        let after = summarize(&m, &cfg);
+        assert!(close(after.two_way_download_bps, 100e6));
+        assert!(close(after.two_way_upload_bps, 10e6));
+        assert_eq!(after.two_way_latency_ms, Some(38.0));
+        assert_eq!(after.two_way_jitter_ms, Some(0.0));
+        // Everything else is untouched.
+        let ordinary = Summary {
+            two_way_download_bps: None,
+            two_way_upload_bps: None,
+            two_way_latency_ms: None,
+            two_way_jitter_ms: None,
+            ..after
+        };
+        assert_eq!(ordinary, before);
+        assert_eq!(after.scores(), before.scores());
+        assert_eq!(m.points(&cfg), points);
+    }
+
+    /// On a shared link one direction waits while the other one runs. Each request alone looks
+    /// twice as fast as the direction really is; both together can't beat the link.
+    #[test]
+    fn two_way_speeds_count_the_waiting() {
+        let cfg = Config::default();
+        let mut m = Measurements::new();
+        let mut s = stage();
+        // A 100 Mbps link that serves the directions in turn, 300 ms each.
+        let turn = |t: f64| ((t / 300.0) as u64).is_multiple_of(2);
+        s.download = readings(20_000.0, 30_000.0, |t| if turn(t) { 100.0 } else { 0.0 });
+        s.upload = readings(20_000.0, 30_000.0, |t| if turn(t) { 0.0 } else { 100.0 });
+        m.two_way = Some(s);
+        let r = summarize(&m, &cfg);
+        let (down, up) = (
+            r.two_way_download_bps.unwrap(),
+            r.two_way_upload_bps.unwrap(),
+        );
+        assert!((down + up - 100e6).abs() < 1e6, "{down} + {up}");
+        assert!((down - 50e6).abs() < 5e6, "{down}");
+    }
+
+    #[test]
+    fn two_way_speed_of_few_or_no_readings() {
+        let cfg = Config::default();
+        let at = |t_ms, bytes| ProgressSample { t_ms, bytes };
+        let speed = |duration_ms, download| {
+            let mut m = Measurements::new();
+            m.two_way = Some(TwoWayMeasurements {
+                duration_ms,
+                download,
+                ..stage()
+            });
+            summarize(&m, &cfg).two_way_download_bps
+        };
+        // A short stage leaves out a fifth: 500 ms of 2,500.
+        let short = readings(
+            20_000.0,
+            22_500.0,
+            |t| if t < 20_500.0 { 10.0 } else { 100.0 },
+        );
+        assert!(close(speed(2_500, short), 100e6));
+        // One finished upload over HTTP, late: from the start of the stage.
+        let one = vec![at(20_000.0, 0), at(30_500.0, 13_125_000)];
+        assert!(close(speed(10_000, one), 10e6));
+        // One early on, then nothing: also from the start of the stage.
+        let early = vec![
+            at(20_000.0, 0),
+            at(22_000.0, 12_500_000),
+            at(30_000.0, 12_500_000),
+        ];
+        assert!(close(speed(10_000, early), 10e6));
+        // Starved after 5 s: the rest of the stage counts too.
+        let starved = vec![
+            at(20_000.0, 0),
+            at(21_000.0, 1_000_000),
+            at(25_000.0, 10_000_000),
+            at(30_000.0, 10_000_000),
+        ];
+        assert!(close(speed(10_000, starved), 8e6));
+        // Nothing got through: no speed, rather than 0.
+        assert_eq!(speed(10_000, vec![]), None);
+        assert_eq!(speed(10_000, readings(20_000.0, 30_000.0, |_| 0.0)), None);
+    }
+
+    #[test]
+    fn a_failed_stage_reports_nothing() {
+        let mut m = Measurements::new();
+        m.two_way = Some(stage());
+        m.two_way.as_mut().unwrap().record.status = PhaseStatus::Failed;
+        assert_eq!(summarize(&m, &Config::default()), Summary::default());
+    }
+
+    #[test]
+    fn speeds_compare_only_when_measured_alike() {
+        let run = |profile: &str, transport, streams| RunResult {
+            profile: profile.into(),
+            transport,
+            streams,
+            ..sample_run()
+        };
+        assert!(run("standard", Transport::Websocket, 8).two_way_comparable());
+        assert!(run("timed", Transport::Http, 2).two_way_comparable());
+        assert!(!run("timed", Transport::Http, 3).two_way_comparable());
+        assert!(!run("quick", Transport::Websocket, 1).two_way_comparable());
+    }
+
+    #[test]
+    fn runs_without_two_way_are_stored_as_before() {
+        let mut r = sample_run();
+        assert!(!serde_json::to_string(&r).unwrap().contains("two_way"));
+        r.two_way = Some(TwoWayRecord {
+            status: PhaseStatus::Done,
+            start_ms: 20_000,
+            end_ms: 30_000,
+        });
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(
+            json.contains(r#""two_way":{"status":"done","start_ms":20000,"end_ms":30000}"#),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<RunResult>(&json).unwrap(), r);
+    }
+
+    #[test]
+    fn group_two_way_totals_and_bottleneck() {
+        let with = |n, down, up, incomplete| GroupMemberInput {
+            two_way_download_bps: Some(down),
+            two_way_upload_bps: Some(up),
+            ..member(n, 1e6, 1e6, incomplete)
+        };
+        let group = |link| {
+            GroupResult::compute(
+                Uuid::nil(),
+                String::new(),
+                37_000,
+                vec![
+                    with(1, 200e6, 100e6, false),
+                    with(2, 140e6, 110e6, false),
+                    with(3, 999e6, 999e6, true),
+                ],
+                Some(link),
+            )
+        };
+        let g = group(360e6);
+        assert!(close(g.aggregate_two_way_download_bps, 340e6));
+        assert!(close(g.aggregate_two_way_upload_bps, 210e6));
+        assert_eq!(g.members[0].two_way_download_bps, Some(200e6));
+        assert!(g.bottleneck_warning, "340 of 360 Mbps in one direction");
+        // The directions are not added up: 550 Mbps in total doesn't fill a 500 Mbps link.
+        assert!(!group(500e6).bottleneck_warning);
+        // Without the stage, the stored result is the same as before.
+        let plain = GroupResult::compute(
+            Uuid::nil(),
+            String::new(),
+            25_000,
+            vec![member(1, 1e6, 1e6, false)],
+            None,
+        );
+        assert!(!serde_json::to_string(&plain).unwrap().contains("two_way"));
     }
 }
