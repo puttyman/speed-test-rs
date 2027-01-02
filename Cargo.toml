@@ -95,7 +95,7 @@ rand = { version = "0.10", optional = true }
 clap = { version = "4.6", features = ["derive"], optional = true }
 directories = { version = "6", optional = true }
 gethostname = { version = "1.1", optional = true }
-if-addrs = { version = "0.15", optional = true }
+if-addrs = { version = "0.16", optional = true }
 leptos_axum = { version = "0.8", optional = true }
 mime_guess = { version = "2", optional = true }
 open = { version = "5.4", optional = true }
